@@ -371,7 +371,7 @@ audio is the pressure that the fluid simulation predicts at your ears (see
 Beside these, **What you'd hear** gives the peak at each ear, the blast at 1 m and
 what arrives when. Changing the listener re-renders in a fraction of a second. The
 blast simulation is cached, and only a change to the gun or the air reruns it (about
-1.5 s).
+1 s for a rifle, up to about 5 s for a tank gun or a gun with a muzzle device).
 
 From the command line, `--sound shot.wav` writes a 48 kHz stereo file:
 
@@ -1464,8 +1464,8 @@ build_exe.ps1    one-command Windows build
 
 - NumPy makes the solver short and readable. The steps are small (a few
   hundred cells), so in NumPy the time goes on the calls rather than the
-  arithmetic: the inner loops (fluxes, cell states, wall losses, and the 2D
-  solver's step) are compiled with Numba in [kernels.py](gun_sim/kernels.py),
+  arithmetic: the inner loops (fluxes, cell states, wall losses, the muzzle
+  blast, and the 2D solver's step) are compiled with Numba in [kernels.py](gun_sim/kernels.py),
   which makes a shot 3 to 4 times faster (an AKM: 2.5 s down to 0.6 s for the
   bore). The first run compiles them, which takes several seconds (once per
   install or build: they are cached). `GUN_SIM_JIT=0` runs the NumPy versions,

@@ -120,6 +120,7 @@ def steps(app):
     ws = app.ws
     panel = app.range_panel
     r = panel.range
+    ws.settings.volume = 0.0    # every sound is still made and played, just not out of the speakers
 
     orig_row = app.rows.row
 

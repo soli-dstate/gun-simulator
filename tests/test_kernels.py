@@ -5,13 +5,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("numba")
+from gun_sim import Gun, devices, fluid, kernels
+from gun_sim.axisym import Afterburn, Axisymmetric
+from gun_sim.chamber import ChamberProfile
+from gun_sim.sound.blast import BlastSource, simulate_blast
 
-from gun_sim import Gun, devices, fluid, kernels  # noqa: E402
-from gun_sim.axisym import Afterburn, Axisymmetric  # noqa: E402
-from gun_sim.chamber import ChamberProfile  # noqa: E402
+pytest.importorskip("numba")  # after kernels, which sets Numba's thread count for it to read on import
 
-RIFLE = Path(__file__).parent.parent / "configs" / "example_rifle.toml"
+RIFLE =Path(__file__).parent.parent / "configs" / "example_rifle.toml"
 
 
 def bore_state(n=40, seed=1):
@@ -94,6 +95,35 @@ def test_axisym_sources():
         assert np.abs(V[k] - U[k]).max() <= 1e-5 * np.abs(U[k]).max()
     assert lost == pytest.approx(s.heat - heat, rel=1e-4)
     assert released == pytest.approx(s.burnt - burnt, rel=1e-4)
+
+
+@pytest.mark.parametrize("burning", [False, True])
+def test_blast_matches(monkeypatch, burning):
+    # Gas goes in, then a little air is drawn back into the bore; steps past the kernel's first 4096 records.
+    t = np.linspace(0.0, 1e-3, 40)
+    mass = 2e-3 * np.minimum(t / 5e-4, 1.0) * (1 - 0.02 * np.maximum(t - 7e-4, 0.0) / 3e-4)
+    source = BlastSource(t=t, mass=mass, energy=1500 * np.maximum.accumulate(mass) / 2e-3, propellant=0.9 * np.maximum.accumulate(mass))
+    if burning:
+        source.heat_t, source.heat, source.heat_radius = t + 2e-4, 300 * np.minimum(t / 1e-3, 1.0), 0.05
+    args = (330.0, 1.24, 101325.0, 288.15, 0.5, 200, 4e-3, 0.02, [0.05, 0.1, 0.3, 0.45])
+    compiled = simulate_blast(source, *args, cfl=0.05)
+    assert compiled.steps > 4096
+    monkeypatch.setattr(kernels, "ENABLED", False)
+    plain = simulate_blast(source, *args, cfl=0.05)
+    assert compiled.steps == plain.steps
+    np.testing.assert_allclose(compiled.time, plain.time, rtol=1e-9)
+    assert np.abs(compiled.pressure - plain.pressure).max() <= 1e-9 * np.abs(plain.pressure).max()
+    assert compiled.source_radius == plain.source_radius
+
+
+def test_a_blast_that_stalls_gives_up():
+    """Air drawn out of a fireball's near-vacuum: time all but stops, and the solver must not run on filling memory."""
+    t = np.linspace(0.0, 1e-3, 40)
+    mass = 2e-3 * np.minimum(t / 5e-4, 1.0) * (1 - 0.2 * np.maximum(t - 7e-4, 0.0) / 3e-4)
+    source = BlastSource(t=t, mass=mass, energy=1500 * np.maximum.accumulate(mass) / 2e-3, propellant=0.9 * np.maximum.accumulate(mass),
+                         heat_t=t + 2e-4, heat=2000 * np.minimum(t / 1e-3, 1.0), heat_radius=0.05)
+    with pytest.raises(ValueError, match="stopped advancing"):
+        simulate_blast(source, 330.0, 1.24, 101325.0, 288.15, 0.5, 200, 4e-3, 0.02, [0.05, 0.1, 0.3, 0.45], cfl=0.05)
 
 
 def test_whole_shot_matches(monkeypatch):

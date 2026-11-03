@@ -1,13 +1,13 @@
 """Compiled inner loops of the flow solvers.
 
-Both solvers take thousands of small steps, and in NumPy each step is dozens of
+The solvers take thousands of small steps, and in NumPy each step is dozens of
 calls on arrays of a few hundred values: the time goes on the calls, not the
 arithmetic. Numba compiles these loops to machine code once (cached on disk,
 per user, so later runs and the worker processes load it instead).
 
-They compute exactly what the NumPy versions in fluid.py and axisym.py do, and
-the tests hold the two together. Set GUN_SIM_JIT=0 (or go without Numba) to use
-the NumPy versions instead.
+They compute exactly what the NumPy versions in fluid.py, axisym.py and
+sound/blast.py do, and the tests hold the two together. Set GUN_SIM_JIT=0 (or go
+without Numba) to use the NumPy versions instead.
 """
 
 from __future__ import annotations
@@ -498,6 +498,173 @@ axisym_rhs_parallel = _jit(_twin(_axisym_rhs, "_axisym_rhs_parallel"), parallel=
 PARALLEL_CELLS = 1000  # grids this big or bigger use axisym_rhs_parallel
 
 
+# ---------- spherical muzzle blast (sound/blast.py) ----------
+
+@_jit
+def _blast_flux(rho_l, u_l, p_l, y_l, rho_r, u_r, p_r, y_r, cva, cvp, rp):
+    """The Rusanov flux between two states of simulate_blast()."""
+    cv_l = cva + y_l * (cvp - cva)
+    cv_r = cva + y_r * (cvp - cva)
+    rg_l = R_AIR + y_l * (rp - R_AIR)
+    rg_r = R_AIR + y_r * (rp - R_AIR)
+    E_l = p_l * cv_l / rg_l + 0.5 * rho_l * u_l * u_l
+    E_r = p_r * cv_r / rg_r + 0.5 * rho_r * u_r * u_r
+    s_l = abs(u_l) + math.sqrt((1 + rg_l / cv_l) * p_l / rho_l)
+    s_r = abs(u_r) + math.sqrt((1 + rg_r / cv_r) * p_r / rho_r)
+    s = s_l if s_l > s_r or s_l != s_l else s_r  # NaN if either is, as np.maximum does
+    return (0.5 * (rho_l * u_l + rho_r * u_r) - 0.5 * s * (rho_r - rho_l),
+            0.5 * (rho_l * u_l * u_l + p_l + rho_r * u_r * u_r + p_r) - 0.5 * s * (rho_r * u_r - rho_l * u_l),
+            0.5 * ((E_l + p_l) * u_l + (E_r + p_r) * u_r) - 0.5 * s * (E_r - E_l),
+            0.5 * (rho_l * y_l * u_l + rho_r * y_r * u_r) - 0.5 * s * (rho_r * y_r - rho_l * y_l))
+
+
+@_jit
+def _blast_rhs(U, dU, W, slope, area, vol, d_area, cva, cvp, rp, gamma, c_far, entropy_far):
+    """simulate_blast()'s rhs(): the time derivative of U into dU, and rho, u, p, Y into W.
+
+    Returns the fastest wave. slope is only room to work in.
+    """
+    n = U.shape[1]
+    wave = 0.0
+    for i in range(n):
+        rho = U[0, i]
+        u = U[1, i] / rho
+        Y = U[3, i] / rho
+        if Y < 0.0:
+            Y = 0.0
+        elif Y > 1.0:
+            Y = 1.0
+        e = U[2, i] / rho - 0.5 * u * u
+        if e < 1.0:
+            e = 1.0
+        cv = cva + Y * (cvp - cva)
+        rg = R_AIR + Y * (rp - R_AIR)
+        p = rho * e * rg / cv
+        W[0, i], W[1, i], W[2, i], W[3, i] = rho, u, p, Y
+        speed = abs(u) + math.sqrt((1 + rg / cv) * p / rho)
+        if speed > wave or speed != speed:  # NaN stays, as np.max does, so a blow-up ends the run
+            wave = speed
+    for k in range(4):
+        slope[k, 0] = slope[k, n - 1] = 0.0
+        for i in range(1, n - 1):
+            slope[k, i] = _minmod(W[k, i] - W[k, i - 1], W[k, i + 1] - W[k, i])
+
+    # The far-field ghost state at the outer edge, from the Riemann invariants.
+    rho, u, p, Y = W[0, n - 1], W[1, n - 1], W[2, n - 1], W[3, n - 1]
+    g1 = gamma - 1
+    outgoing = u + 2 * math.sqrt(gamma * p / rho) / g1
+    incoming = -2 * c_far / g1
+    u_far = 0.5 * (outgoing + incoming)
+    c_b = 0.25 * g1 * (outgoing - incoming)
+    entropy = p / rho ** gamma if u_far >= 0 else entropy_far
+    rho_far = (c_b * c_b / (gamma * entropy)) ** (1 / g1)
+    p_far = entropy * rho_far ** gamma
+
+    # Cell by cell from the centre out: the flux through the outer face, less the last one's.
+    in0 = in1 = in2 = in3 = 0.0  # the centre face has zero area
+    for i in range(n):
+        if i < n - 1:
+            f0, f1, f2, f3 = _blast_flux(
+                W[0, i] + 0.5 * slope[0, i], W[1, i] + 0.5 * slope[1, i], W[2, i] + 0.5 * slope[2, i], W[3, i] + 0.5 * slope[3, i],
+                W[0, i + 1] - 0.5 * slope[0, i + 1], W[1, i + 1] - 0.5 * slope[1, i + 1], W[2, i + 1] - 0.5 * slope[2, i + 1],
+                W[3, i + 1] - 0.5 * slope[3, i + 1], cva, cvp, rp)
+        else:
+            f0, f1, f2, f3 = _blast_flux(rho, u, p, Y, rho_far, u_far, p_far, Y, cva, cvp, rp)
+        a = area[i + 1]
+        out0, out1, out2, out3 = f0 * a, f1 * a, f2 * a, f3 * a
+        v = vol[i]
+        dU[0, i] = -(out0 - in0) / v
+        dU[1, i] = -(out1 - in1) / v + W[2, i] * d_area[i] / v
+        dU[2, i] = -(out2 - in2) / v
+        dU[3, i] = -(out3 - in3) / v
+        in0, in1, in2, in3 = out0, out1, out2, out3
+    return wave
+
+
+@_jit
+def _value_at(x, xp, fp, left):
+    """np.interp at one place"""
+    j = np.searchsorted(xp, x, side="right") - 1
+    if j < 0:
+        return left
+    if j >= xp.size - 1:
+        return fp[-1]
+    return (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]) * (x - xp[j]) + fp[j]
+
+
+@_jit
+def blast_march(U, t, t_end, dx, cfl, area, vol, d_area, at, weight, n_src, v_src, n_heat, v_heat,
+                t_src, m_src, e_src, y_src, heat_t, heat, cva, cvp, rp, gamma, c_far, entropy_far, max_steps):
+    """The time loop of simulate_blast(), on U in place. heat is empty if nothing burns.
+
+    Returns the time of each step and the pressure at the probes then, (steps, probes).
+    """
+    nv, n = U.shape
+    dU, dU1, U1 = np.empty((nv, n)), np.empty((nv, n)), np.empty((nv, n))
+    W, slope = np.empty((nv, n)), np.empty((nv, n))
+    room = 4096
+    times, rec = np.empty(room), np.empty((room, at.size))
+    steps = 0
+    burning = heat.size > 0
+    m_prev = _value_at(t, t_src, m_src, m_src[0])
+    e_prev = _value_at(t, t_src, e_src, e_src[0])
+    y_prev = _value_at(t, t_src, y_src, y_src[0])
+    q_prev = _value_at(t, heat_t, heat, 0.0) if burning else 0.0
+    while t < t_end and steps < max_steps:
+        wave = _blast_rhs(U, dU, W, slope, area, vol, d_area, cva, cvp, rp, gamma, c_far, entropy_far)
+        dt = cfl * dx / wave
+        if t_end - t < dt:
+            dt = t_end - t
+        if steps == room:
+            room *= 2
+            more_times, more_rec = np.empty(room), np.empty((room, at.size))
+            more_times[:steps] = times
+            more_rec[:steps] = rec
+            times, rec = more_times, more_rec
+        times[steps] = t
+        for j in range(at.size):
+            rec[steps, j] = W[2, at[j]] * (1 - weight[j]) + W[2, at[j] + 1] * weight[j]
+
+        for k in range(nv):
+            for i in range(n):
+                U1[k, i] = U[k, i] + dt * dU[k, i]
+        _blast_rhs(U1, dU1, W, slope, area, vol, d_area, cva, cvp, rp, gamma, c_far, entropy_far)
+        for k in range(nv):
+            for i in range(n):
+                U[k, i] = 0.5 * (U[k, i] + U1[k, i] + dt * dU1[k, i])
+        t += dt
+        steps += 1
+
+        # Gas from the muzzle enters the source sphere (operator split).
+        m_now = _value_at(t, t_src, m_src, m_src[0])
+        e_now = _value_at(t, t_src, e_src, e_src[0])
+        y_now = _value_at(t, t_src, y_src, y_src[0])
+        dm, de, dy = m_now - m_prev, e_now - e_prev, y_now - y_prev
+        m_prev, e_prev, y_prev = m_now, e_now, y_now
+        if dm > 0:
+            for i in range(n_src):
+                U[0, i] += dm / v_src
+                U[2, i] += max(de, 0.0) / v_src
+                U[3, i] += min(max(dy, 0.0), dm) / v_src
+        elif dm < 0:
+            # Air drawn back into the bore: take it from the source cells as they are.
+            m_cells = 0.0
+            for i in range(n_src):
+                m_cells += U[0, i] * vol[i]
+            keep = 1 - min(-dm / m_cells, 0.5)
+            for k in range(nv):
+                for i in range(n_src):
+                    U[k, i] *= keep
+        if burning:
+            # The fireball's heat, spread evenly through its volume.
+            q_now = _value_at(t, heat_t, heat, 0.0)
+            if q_now > q_prev:
+                for i in range(n_heat):
+                    U[2, i] += (q_now - q_prev) / v_heat
+            q_prev = q_now
+    return times[:steps], rec[:steps]
+
+
 def warm() -> None:
     """Compile every kernel now (or load it from the cache), with the argument types the solvers pass.
 
@@ -514,6 +681,8 @@ def warm() -> None:
     bore_rhs(f, f, f, f, f, nodes, nodes, True, np.zeros(5), edges, area, 1.0)
     bore_primitives(f, f, 2 * f, nodes, nodes, 0.1 * f, True, edges, edges, 1.0, 1.25, 1e-3)
     bore_wall_losses(f, f, 2 * f, f, nodes, edges, area, 1.0, 1e-6, 1.0, 1.25, 0.03, 8e-5, 0.75, 300.0)
+    blast_march(np.ones((4, 4)), 0.0, 0.0, 0.1, 0.45, nodes, f, f, np.zeros(1, np.intp), np.zeros(1), 1, 1.0, 1, 1.0,
+                f, f, f, f, f, f, 717.0, 1375.0, 330.0, 1.4, 340.0, 1e5, 1)
     for shape in ((4, 3), (40, 25)):  # one-thread and parallel
         for burn in (None, Afterburn(0.3, 1e7, 0.6)):
             solid = np.zeros(shape, bool)

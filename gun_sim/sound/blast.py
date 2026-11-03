@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .. import kernels
 from .settings import GAMMA_AIR, R_AIR
 
 
@@ -153,45 +154,61 @@ def simulate_blast(source: BlastSource, gas_constant: float, gas_gamma: float,
     t = float(t_src[started[0] - 1]) if started.size and started[0] > 0 else float(t_src[0])
     m_prev, e_prev, y_prev = (np.interp(t, t_src, a) for a in (m_src, e_src, y_src))
     burning = source.heat is not None and source.heat.size and source.heat[-1] > 0
+    n_heat, v_heat = 0, 0.0
     if burning:
         n_heat = max(n_src, int(np.searchsorted(r_c, min(source.heat_radius, 0.45 * radius))))
         v_heat = vol[:n_heat].sum()
         q_prev = float(np.interp(t, source.heat_t, source.heat, left=0.0))
 
-    times = []
-    rec = []
-    steps = 0
-    while t < t_end:
-        k1, u, p, c = rhs(U)
-        dt = min(cfl * dx / np.max(np.abs(u) + c), t_end - t)
-        rec.append(p[pi] * (1 - pw) + p[pi + 1] * pw)
-        times.append(t)
+    # A bore drawing air back out of a source with almost none left thins it until the time step all but vanishes.
+    # This is 100 times the steps the speed of sound alone needs, which no shot comes near.
+    max_steps = int(100 * (t_end - t) * c_a / (cfl * dx)) + 1000
 
-        U1 = U + dt * k1
-        k2 = rhs(U1)[0]
-        U = 0.5 * (U + U1 + dt * k2)
-        t += dt
-        steps += 1
+    if kernels.ENABLED:
+        heat_t, heat = (np.asarray(a, dtype=float) for a in (source.heat_t, source.heat)) if burning else (np.zeros(0), np.zeros(0))
+        times, rec = kernels.blast_march(U, t, t_end, dx, cfl, area, vol, d_area, pi, pw, n_src, v_src, n_heat, v_heat,
+                                         *(np.asarray(a, dtype=float) for a in (t_src, m_src, e_src, y_src)), heat_t, heat,
+                                         cv_a, cv_p, float(gas_constant), GAMMA_AIR, c_a, entropy_a, max_steps)
+        steps = times.size
+        pressure = rec.T - ambient_pressure
+    else:
+        times = []
+        rec = []
+        steps = 0
+        while t < t_end and steps < max_steps:
+            k1, u, p, c = rhs(U)
+            dt = min(cfl * dx / np.max(np.abs(u) + c), t_end - t)
+            rec.append(p[pi] * (1 - pw) + p[pi + 1] * pw)
+            times.append(t)
 
-        # Gas from the muzzle enters the source sphere (operator split).
-        m_now, e_now, y_now = (np.interp(t, t_src, a) for a in (m_src, e_src, y_src))
-        dm, de, dy = m_now - m_prev, e_now - e_prev, y_now - y_prev
-        m_prev, e_prev, y_prev = m_now, e_now, y_now
-        if dm > 0:
-            U[0, :n_src] += dm / v_src
-            U[2, :n_src] += max(de, 0.0) / v_src
-            U[3, :n_src] += min(max(dy, 0.0), dm) / v_src
-        elif dm < 0:
-            # Air drawn back into the bore: take it from the source cells as they are.
-            m_cells = U[0, :n_src] @ vol[:n_src]
-            U[:, :n_src] *= 1 - min(-dm / m_cells, 0.5)
-        if burning:
-            # The fireball's heat, spread evenly through its volume.
-            q_now = float(np.interp(t, source.heat_t, source.heat, left=0.0))
-            if q_now > q_prev:
-                U[2, :n_heat] += (q_now - q_prev) / v_heat
-            q_prev = q_now
+            U1 = U + dt * k1
+            k2 = rhs(U1)[0]
+            U = 0.5 * (U + U1 + dt * k2)
+            t += dt
+            steps += 1
 
-    pressure = np.array(rec).T - ambient_pressure
-    return BlastResult(radii=probes, time=np.array(times), pressure=pressure,
+            # Gas from the muzzle enters the source sphere (operator split).
+            m_now, e_now, y_now = (np.interp(t, t_src, a) for a in (m_src, e_src, y_src))
+            dm, de, dy = m_now - m_prev, e_now - e_prev, y_now - y_prev
+            m_prev, e_prev, y_prev = m_now, e_now, y_now
+            if dm > 0:
+                U[0, :n_src] += dm / v_src
+                U[2, :n_src] += max(de, 0.0) / v_src
+                U[3, :n_src] += min(max(dy, 0.0), dm) / v_src
+            elif dm < 0:
+                # Air drawn back into the bore: take it from the source cells as they are.
+                m_cells = U[0, :n_src] @ vol[:n_src]
+                U[:, :n_src] *= 1 - min(-dm / m_cells, 0.5)
+            if burning:
+                # The fireball's heat, spread evenly through its volume.
+                q_now = float(np.interp(t, source.heat_t, source.heat, left=0.0))
+                if q_now > q_prev:
+                    U[2, :n_heat] += (q_now - q_prev) / v_heat
+                q_prev = q_now
+        times = np.array(times)
+        pressure = np.array(rec).T - ambient_pressure
+
+    if steps >= max_steps:
+        raise ValueError("the muzzle blast stopped advancing: the bore draws back more air than is left around the muzzle")
+    return BlastResult(radii=probes, time=times, pressure=pressure,
                        source_radius=float(r_f[n_src]), steps=steps)
