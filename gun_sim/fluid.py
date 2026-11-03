@@ -73,13 +73,10 @@ density, so a cell packed with grains passes less gas.
 
 from __future__ import annotations
 
-import json
-import threading
-from dataclasses import asdict
 
 import numpy as np
 
-from . import action, devices, kernels, revolver, rifling
+from . import action, devices, kernels, revolver, rifling, shots
 from .chamber import chamber_profile
 from .config import Gun
 from .grainbed import GrainBed
@@ -209,22 +206,6 @@ def bore_rhs(q, u, p, e, c, w, nodes, ghost, chamber):
     return _bore_rhs(q, u, p, e, c, w, nodes, ghost, chamber)
 
 
-_cache: dict = {}
-_cache_lock = threading.Lock()
-
-
-def _cache_key(gun: Gun, blowdown_time: float, ambient_pressure: float) -> str:
-    data = asdict(gun)
-    data.pop("feed", None)   # the magazine doesn't change the shot
-    return json.dumps([data, blowdown_time, ambient_pressure], sort_keys=True)
-
-
-def _store(key: str, shot: ShotResult) -> None:
-    if key not in _cache and len(_cache) >= 4:
-        _cache.pop(next(iter(_cache)))
-    _cache[key] = shot
-
-
 def simulate_cached(gun: Gun, blowdown_time: float = 0.0, ambient_pressure: float = ATMOSPHERE,
                     run=None) -> ShotResult:
     """simulate(), remembered for the last few guns.
@@ -235,18 +216,14 @@ def simulate_cached(gun: Gun, blowdown_time: float = 0.0, ambient_pressure: floa
 
     run(simulate, gun, **kwargs), if given, is how simulate() gets called (e.g. in a worker process).
     """
-    key = _cache_key(gun, blowdown_time, ambient_pressure)
-    with _cache_lock:
-        if key not in _cache:
-            kwargs = {"blowdown_time": blowdown_time, "ambient_pressure": ambient_pressure}
-            _store(key, run(simulate, gun, **kwargs) if run else simulate(gun, **kwargs))
-        return _cache[key]
+    kwargs = {"blowdown_time": blowdown_time, "ambient_pressure": ambient_pressure}
+    return shots.cached(gun, blowdown_time, ambient_pressure,
+                        lambda: run(simulate, gun, **kwargs) if run else simulate(gun, **kwargs))
 
 
 def remember(gun: Gun, blowdown_time: float, ambient_pressure: float, shot: ShotResult) -> None:
     """Hand simulate_cached() a shot solved elsewhere (another process), so it isn't solved again."""
-    with _cache_lock:
-        _store(_cache_key(gun, blowdown_time, ambient_pressure), shot)
+    shots.remember(gun, blowdown_time, ambient_pressure, shot)
 
 
 def simulate(gun: Gun, profile_count: int = 8, blowdown_time: float = 0.0,

@@ -56,7 +56,6 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
-from .axisym import Axisymmetric
 
 STEEL_DENSITY = 7850.0
 SNAPSHOTS = 10
@@ -258,6 +257,7 @@ class DeviceCoupling:
         self.gun = gun
         self.grid = g = device_grid(gun)
         prop = gun.propellant
+        from .axisym import Axisymmetric  # loads the compiled kernels; the rest of this module doesn't need them
         self.solver = Axisymmetric(g.h, g.x0, g.solid, g.open_x, g.open_r, prop.gas_constant, prop.gamma,
                                    ambient_pressure, ambient_temperature, force_from=0.0)
         self.p0 = ambient_pressure
@@ -460,6 +460,7 @@ def port_discharge(gun, loads, window: float = 1.2e-3) -> dict | None:
         t_end = min(t_open + window, float(loads.t[-1]))
         g, chamber = port_grid(gun)
         prop = gun.propellant
+        from .axisym import Axisymmetric
         s = Axisymmetric(g.h, g.x0, g.solid, g.open_x, g.open_r, prop.gas_constant, prop.gamma,
                          AMBIENT, AIR_TEMPERATURE, wall_heat=False, cfl=0.7)
         cv = prop.gas_constant / (prop.gamma - 1)

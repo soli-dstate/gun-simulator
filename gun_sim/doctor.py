@@ -1,4 +1,4 @@
-"""The expert editor's assistant: every error in a gun config, and a fix for each.
+"""The Problems list's assistant: every error in a gun config, and a fix for each.
 
 Gun.validate() stops at the first problem, so the checker works through them one at a
 time: it finds the error, searches for a field change that clears it (or at least moves

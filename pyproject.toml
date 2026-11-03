@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Customisable gun simulator with fluid-dynamics interior ballistics"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "numba>=0.61", "pywebview>=6.0"]
+dependencies = ["numpy>=1.26", "numba>=0.61", "imgui-bundle>=1.92", "moderngl>=5.10", "sounddevice>=0.5"]
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8"]
@@ -17,13 +17,10 @@ build = ["pyinstaller>=6.10"]
 
 [project.scripts]
 gun-sim = "gun_sim.__main__:main"
-gun-sim-ui = "gun_sim.ui.app:main"
+gun-sim-ui = "gun_sim.ui.main:main"
 
 [tool.setuptools]
-packages = ["gun_sim", "gun_sim.sound", "gun_sim.ui"]
-
-[tool.setuptools.package-data]
-"gun_sim.ui" = ["static/*", "static/js/*", "static/js/viewer3d/*"]
+packages = ["gun_sim", "gun_sim.sound", "gun_sim.ui", "gun_sim.ui.audio", "gun_sim.ui.gfx", "gun_sim.ui.panels", "gun_sim.ui.scene", "gun_sim.ui.scene.rotary_styles"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

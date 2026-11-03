@@ -1,4 +1,4 @@
-"""Easy mode: build a whole gun from a cartridge, a load, a kind of gun and a barrel length.
+"""Recipes: build a whole gun from a cartridge, a load, a kind of gun and a barrel length.
 
 The person picks what they would pick in a gun shop. The builder does the rest:
 
@@ -585,7 +585,7 @@ def _predict(gun: Gun, c: Cartridge, notes: list) -> dict:
     elif field_name:
         status = res.status if res is not None else "error"
         _note(notes, "Action may not cycle", f"No setting of the {KNOB_LABELS[field_name]} made it cycle cleanly "
-              f"({status}). Fine-tune it in Expert mode.", "warn")
+              f"({status}). Set it yourself in the Action and recoil section, or try Tune the action.", "warn")
     energy = 0.5 * gun.flight_mass * r.muzzle_velocity**2
     if c.max_pressure:
         ratio = pressure / c.max_pressure

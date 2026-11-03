@@ -42,7 +42,6 @@ seeps out of the exit and rises (the trickle).
 
 from __future__ import annotations
 
-import base64
 import json
 import math
 import threading
@@ -50,7 +49,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from . import devices, fluid
+from . import devices, fluid, shots
 from .axisym import Afterburn, Axisymmetric
 from .propellants import combustibles, inhibition, smokiness
 
@@ -263,7 +262,7 @@ _cache_lock = threading.Lock()
 
 def simulate_cached(gun, blowdown_time: float, ambient_pressure: float = fluid.ATMOSPHERE) -> tuple:
     """simulate() on the cached fluid shot, remembered for the last couple of guns. Returns (plume, shot)."""
-    key = fluid._cache_key(gun, blowdown_time, ambient_pressure)
+    key = shots.key(gun, blowdown_time, ambient_pressure)
     with _cache_lock:
         if key not in _cache:
             shot = fluid.simulate_cached(gun, blowdown_time=blowdown_time, ambient_pressure=ambient_pressure)
@@ -275,14 +274,10 @@ def simulate_cached(gun, blowdown_time: float, ambient_pressure: float = fluid.A
         return _cache[key]
 
 
-def _bytes(a: np.ndarray) -> str:
-    return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode("ascii")
-
-
 def to_json(r: PlumeResult, shot) -> dict:
     """The plume for the 3D view.
 
-    frames: base64 bytes, frames + 1 layers of nr rows of nx cells, two bytes per cell: the
+    frames: bytes, frames + 1 layers of nr rows of nx cells, two bytes per cell: the
     temperature, (T - 250 K) / 3000 K * 255, and the propellant gas's density,
     (log10(kg/m^3) + 5) / 7 * 255 (0 = none). The extra last layer is the cloud carried on
     after the window: the last frame without the gas still in the bore or the device.
@@ -306,7 +301,7 @@ def to_json(r: PlumeResult, shot) -> dict:
         "x_edges": (g.x_edges * 1e3).tolist(),
         "r_edges": (g.r_edges * 1e3).tolist(),
         "nx": int(g.dims["nx"]), "nr": int(g.dims["nr"]), "layers": int(cells.shape[0]),
-        "frames": _bytes(cells),
+        "frames": np.ascontiguousarray(cells).tobytes(),
         "times": r.times.tolist(),
         "glow": r.glow.tolist(),
         "glow_x": (r.glow_x * 1e3).tolist(),

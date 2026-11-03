@@ -157,8 +157,7 @@ def test_plume_json(plumes):
     gun = Gun.load(RIFLE)
     shot = fluid.simulate_cached(gun, blowdown_time=BLOWDOWN)
     d = plume.to_json(r, shot)
-    import base64
-    cells = base64.b64decode(d["frames"])
+    cells = d["frames"]
     assert len(cells) == d["nx"] * d["nr"] * d["layers"] * 2
     assert d["layers"] == len(d["times"]) + 1
     assert len(d["x_edges"]) == d["nx"] + 1 and len(d["r_edges"]) == d["nr"] + 1

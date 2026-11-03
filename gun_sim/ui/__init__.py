@@ -1,1 +1,1 @@
-"""Browser-based user interface for the gun simulator."""
+"""Native desktop user interface for the gun simulator."""

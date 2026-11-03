@@ -1,19 +1,22 @@
-"""Backend calls behind the UI, shared by the desktop window and the browser fallback."""
+"""Backend calls behind the UI.
+
+Importing this module loads no compiled solver, so the window and the light workers stay small. The solvers load on
+first use, and only ever in the worker lanes that run them (parallel.COMPILED).
+"""
 
 from __future__ import annotations
 
-import base64
+import importlib
 import math
 import tomllib
 import traceback
 from dataclasses import asdict
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 
-from .. import (action, autoloader, designer, devices, doctor, evacuator, exterior, fluid, lumped, parallel, plume,
-                projectiles, rifling, rotary, sound, terminal)
+from .. import (action, autoloader, designer, doctor, evacuator, exterior, lumped, parallel, projectiles, rifling,
+                rotary, shots, terminal)
 from ..config import (ACTION_TYPES, CASE_MATERIALS, CORE_MATERIALS, CYLINDER_LOADING, DEVICE_TYPES, FEED_TYPES,
                       FIRE_MODES, LOCKINGS, PROJECTILE_TYPES, STANCES, STYLES, TRIGGER_TYPES, Gun)
 from ..designer import CONFIG_DIR
@@ -21,9 +24,23 @@ from ..propellants import COMPOSITIONS, GRAINS, SUPPRESSANTS
 from ..results import ShotResult
 from ..sound import GROUNDS, PRESET_LABELS, PRESETS, SoundSettings
 
-STATIC_DIR = Path(__file__).parent / "static"
+class _OnFirstUse:
+    """A module that imports when something is first read from it."""
 
-MODELS = {"fluid": fluid.simulate, "lumped": lumped.simulate}
+    def __init__(self, name: str):
+        self._name = name
+
+    def __getattr__(self, attr: str):
+        return getattr(importlib.import_module(self._name), attr)
+
+
+devices = _OnFirstUse("gun_sim.devices")
+fluid = _OnFirstUse("gun_sim.fluid")
+plume = _OnFirstUse("gun_sim.plume")
+sound = _OnFirstUse("gun_sim.sound")
+
+MODELS = ("fluid", "lumped")
+ATMOSPHERE = lumped.ATMOSPHERE
 MAX_POINTS = 600
 BLOWDOWN = 0.025  # s after exit the bore is solved on (the sound's default), so recoil includes the gas jet
 
@@ -344,8 +361,9 @@ def sound_schema() -> dict:
     }
 
 
-def _b64(a: np.ndarray) -> str:
-    return base64.b64encode(np.asarray(a, dtype="<f4").tobytes()).decode("ascii")
+def _f4(a: np.ndarray) -> np.ndarray:
+    """A sound channel, as the audio engine plays it."""
+    return np.asarray(a, dtype="<f4")
 
 
 def _envelope(t: np.ndarray, y: np.ndarray, points: int = 1500) -> tuple[list, list]:
@@ -368,8 +386,12 @@ def _shot(gun: Gun, blowdown: float, ambient: float) -> tuple:
 
     Returns it as a seed for parallel.submit(), so the jobs built on it don't solve it again.
     """
-    shot = fluid.simulate_cached(gun, blowdown, ambient, run=partial(parallel.run, "bore"))
+    shot = shots.cached(gun, blowdown, ambient, lambda: parallel.run("bore", _solve_shot, gun, blowdown, ambient))
     return gun, blowdown, ambient, shot
+
+
+def _solve_shot(gun: Gun, blowdown: float, ambient: float) -> ShotResult:
+    return fluid.simulate(gun, blowdown_time=blowdown, ambient_pressure=ambient)
 
 
 def synthesize(payload: dict) -> dict:
@@ -396,17 +418,17 @@ def _sound_json(gun: Gun, s: SoundSettings, burst: int = 1) -> dict:
     return {
         "sample_rate": snd.sample_rate,
         "start_time": snd.start_time,
-        "left": _b64(snd.left),
-        "right": _b64(snd.right),
-        "reference": _b64(snd.reference),
-        "references": {k: _b64(v) for k, v in snd.references.items()},
+        "left": _f4(snd.left),
+        "right": _f4(snd.right),
+        "reference": _f4(snd.reference),
+        "references": {k: _f4(v) for k, v in snd.references.items()},
         "crack_source": snd.crack_source,
         "events": snd.events,
         "stems": [{"name": m["name"], "kind": m["kind"], "time": m["time"], "peak": m["peak"],
-                   "left": _b64(m["left"]), "right": _b64(m["right"]),
-                   "reference": None if m["reference"] is None else _b64(m["reference"]),
+                   "left": _f4(m["left"]), "right": _f4(m["right"]),
+                   "reference": None if m["reference"] is None else _f4(m["reference"]),
                    "references": None if m["references"] is None
-                   else {k: _b64(v) for k, v in m["references"].items()}}
+                   else {k: _f4(v) for k, v in m["references"].items()}}
                   for m in snd.stems],
         "stats": snd.stats,
         "waveform": {"time": wt, "pressure": wp},
@@ -446,7 +468,7 @@ def target_schema() -> dict:
 
 
 def design(payload: dict) -> dict:
-    """Easy mode: a whole gun from a cartridge, a load, a kind of gun and a barrel length (see designer.py)."""
+    """A recipe: a whole gun from a cartridge, a load, a kind of gun and a barrel length (see designer.py)."""
     return designer.design(payload)
 
 
@@ -640,7 +662,7 @@ def simulate(payload: dict) -> dict:
     models = payload.get("models") or list(MODELS)
     # The UI passes the sound's air and blowdown time, so this run is the one the sound uses too.
     blowdown = float(payload.get("blowdown", BLOWDOWN))
-    ambient = float(payload.get("ambient_pressure", fluid.ATMOSPHERE))
+    ambient = float(payload.get("ambient_pressure", ATMOSPHERE))
     burst, rounds = _burst_rounds(payload, gun)
     for name in models:
         if name not in MODELS:
@@ -689,7 +711,7 @@ def cycle(payload: dict) -> dict:
     if name not in MODELS:
         raise ValueError(f"unknown model {name!r}")
     blowdown = float(payload.get("blowdown", BLOWDOWN))
-    ambient = float(payload.get("ambient_pressure", fluid.ATMOSPHERE))
+    ambient = float(payload.get("ambient_pressure", ATMOSPHERE))
     burst, rounds = _burst_rounds(payload, gun)
     seed = _shot(gun, blowdown, ambient) if name == "fluid" or gun.muzzle_device.type != "none" else None
     return parallel.run(name, _action_json, name, gun, blowdown, ambient, burst, rounds, seed=seed)
@@ -708,12 +730,12 @@ def _model_json(name: str, gun: Gun, blowdown: float, ambient: float, burst: int
 
 def _model_result(name: str, gun: Gun, blowdown: float, ambient: float) -> ShotResult:
     if name == "fluid":
-        r = fluid.simulate_cached(gun, blowdown_time=blowdown, ambient_pressure=ambient)
+        r = shots.cached(gun, blowdown, ambient, lambda: _solve_shot(gun, blowdown, ambient))
     else:
-        r = MODELS[name](gun, blowdown_time=blowdown)
+        r = lumped.simulate(gun, blowdown_time=blowdown)
         if gun.muzzle_device.type != "none" and r.left_muzzle:
             # The lumped model has no 2D device of its own: borrow the fluid model's, lined up on its exit.
-            f = fluid.simulate_cached(gun, blowdown_time=blowdown, ambient_pressure=ambient)
+            f = shots.cached(gun, blowdown, ambient, lambda: _solve_shot(gun, blowdown, ambient))
             if f.device is not None:
                 r.loads = devices.with_device(r.loads, f.device, r.muzzle_time - f.muzzle_time,
                                               source=f.loads, exit_time=r.muzzle_time)
@@ -730,7 +752,7 @@ def plume_field(payload: dict) -> dict:
     """
     gun = Gun.from_dict(payload["gun"])
     blowdown = float(payload.get("blowdown", BLOWDOWN))
-    ambient = float(payload.get("ambient_pressure", fluid.ATMOSPHERE))
+    ambient = float(payload.get("ambient_pressure", ATMOSPHERE))
     return parallel.run("plume", _plume_json, gun, blowdown, ambient, seed=_shot(gun, blowdown, ambient))
 
 
@@ -741,6 +763,30 @@ def _plume_json(gun: Gun, blowdown: float, ambient: float) -> dict:
 def warm() -> None:
     """Boot the workers in the background while the window opens."""
     parallel.warm("bore", "sound", "plume", *MODELS)
+
+
+def estimate(gun_data: dict, model: str = "lumped") -> dict:
+    """The headline answers for a gun: the shot and the recoil it implies.
+
+    The lumped model takes a fraction of a second for a small arm, so it can follow every edit, in a light lane. The
+    fluid model is the full answer, for a study that wants it, and needs a lane that has the compiled solvers.
+    """
+    gun = Gun.from_dict(gun_data)
+    r = _solve_shot(gun, BLOWDOWN, ATMOSPHERE) if model == "fluid" else lumped.simulate(gun, blowdown_time=BLOWDOWN)
+    out = {"left_muzzle": bool(r.left_muzzle), "muzzle_velocity": float(r.muzzle_velocity),
+           "peak_pressure": float(r.peak_breech_pressure), "burnt": float(r.burnt_at_muzzle),
+           "muzzle_time": float(r.muzzle_time),
+           "muzzle_energy": 0.5 * gun.flight_mass * float(r.muzzle_velocity) ** 2,
+           "stability": None, "impulse": None, "free_recoil_energy": None, "status": None, "cyclic_rate": None}
+    if not r.left_muzzle or not math.isfinite(r.muzzle_velocity):
+        return out
+    if gun.barrel.twist:
+        out["stability"] = float(rifling.stability(gun, r.muzzle_velocity))
+    if r.loads is not None:
+        a = action.simulate(gun, r)
+        out.update(impulse=float(a.impulse), free_recoil_energy=float(a.free_recoil_energy), status=a.status,
+                   cyclic_rate=None if a.cyclic_rate is None else float(a.cyclic_rate))
+    return out
 
 
 def trajectory(payload: dict) -> dict:
@@ -783,7 +829,7 @@ def trajectory(payload: dict) -> dict:
 
 
 def check(payload: dict) -> dict:
-    """Expert mode's error count and assistant: every error in payload["gun"] with a fix (see doctor.py).
+    """The Problems list and its assistant: every error in payload["gun"] with a fix (see doctor.py).
 
     payload["reference"] is the last config that passed, so a bad edit can be undone.
     """

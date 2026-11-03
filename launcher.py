@@ -2,8 +2,9 @@
 
 import multiprocessing
 
-from gun_sim.ui.app import main
-
 if __name__ == "__main__":
-    multiprocessing.freeze_support()  # the simulation's worker processes start from this exe too
+    multiprocessing.freeze_support()  # the simulation's worker processes start from this exe too, and stop here
+
+    from gun_sim.ui.main import main
+
     main()

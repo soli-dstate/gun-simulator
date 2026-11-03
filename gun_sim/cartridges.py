@@ -1,4 +1,4 @@
-"""Library of standard cartridges and their service and commercial loads, for the easy-mode builder.
+"""Library of standard cartridges and their service and commercial loads, for the recipe builder.
 
 Every cartridge has its metric (NATO / CIP) designation and its imperial
 (SAAMI / commercial) name, e.g. "7.62x51mm NATO" and ".308 Winchester".

@@ -6,8 +6,8 @@ equations instead of a single "average pressure". Every part of the gun
 (barrel, chamber, projectile, propellant chemistry and grain geometry) is a
 parameter you can change.
 
-> Status: early prototype. A shot can be simulated end to end from a config
-> file. Everything else is on the roadmap below.
+> Status: a working prototype. A shot can be simulated end to end from the
+> desktop app or a config file. What's still open is on the roadmap below.
 
 ## Quick start
 
@@ -48,95 +48,138 @@ and for the gas-operated preset, `configs/example_gas_rifle.toml`:
 python -m gun_sim.ui          # or: gun-sim-ui
 ```
 
-This opens the simulator in its own window. It uses
-[pywebview](https://pywebview.flowrl.com/), which on Windows hosts the UI in
-Edge WebView2 (already part of Windows 10 and 11). **Open…** and **Save…**
-load and save gun `.toml` files, and in Expert mode **Start from a preset** picks one from `configs/`
-(the example rifle, the same cartridge in a gas-operated rifle, that rifle
-with a suppressor, a roller-delayed rifle, a two-phase grain bed, a
-7-perforated-grain load, a hollow-point round, and three real rifles: the
-M4A1, AKM and AK-74; two cannon, the Mk44 Bushmaster II 30 mm chain gun and the
-Rheinmetall Rh-120 L/55 120 mm smoothbore tank gun; and five handguns: the Colt
-M1911A1, the Beretta M9, the Glock 17, the Colt Anaconda and the Colt Single
-Action Army; and six rotary guns: the M134 Minigun, M61A1 Vulcan, GAU-8/A Avenger, GSh-6-23, the
-Slostin machine gun and the Mauser BK-27 revolver cannon).
+This opens the simulator in a native window, drawn with
+[Dear ImGui](https://github.com/ocornut/imgui) and OpenGL 3.3 (through
+[imgui-bundle](https://github.com/pthom/imgui_bundle) and
+[moderngl](https://github.com/moderngl/moderngl)), with its sound played through
+[sounddevice](https://python-sounddevice.readthedocs.io/). The window draws only
+when something on it changes. The solvers run in worker processes that start
+when they are first needed and close after five idle minutes, so a window left
+open stays small. The last gun comes back with its changes the next time you
+start it.
 
-The bar along the top has four tabs (**Workshop**, **Range**, **Target**,
-**Analysis**), an **Easy / Expert** mode switch and a **Metric / Imperial**
-units switch. Imperial shows inches, grains, ft/s, ft·lbf, psi, yards and
-pounds everywhere, the expert form included (typed values are read in the units
-shown); the simulator itself stays in SI.
+| Option | Meaning |
+| --- | --- |
+| `GUN.toml` | open this gun file |
+| `--preset NAME` | start with this preset (its file name in `configs/`, without `.toml`) |
+| `--fresh` | don't bring back the last session |
+| `--data FOLDER` | keep settings and saved guns here instead of `%APPDATA%\GunSimulator` |
 
-**Workshop, Easy mode.** Build a gun without knowing any interior ballistics,
-in four steps: pick a **cartridge** (search by either name: *7.62×51mm NATO*
-or *.308 Winchester*, *9×19mm Parabellum* or *9mm Luger*; filter by pistol,
-revolver, intermediate, full-power, magnum, heavy or cannon), a **load**
-(ball, AP, soft point, hollow point, match; the bullet weight in grains and
-grams), a **gun** (striker-fired, 1911-style or DA/SA pistol, pistol-calibre
-carbine, submachine gun, double- or single-action revolver, bolt action,
-AR-style semi or select fire, AK, gas-piston battle rifle, roller-delayed,
-belt-fed machine gun, chain gun, tank gun; only the ones that take the
-cartridge are offered), and a **barrel length** and muzzle device. The computer
-does the rest (`gun_sim/designer.py`): the case, bullet and bore come from the
-cartridge library (`gun_sim/cartridges.py`, 24 cartridges with their
-published dimensions and service loads); the chamber volume is the case's
-powder space under the seated bullet; the powder's burn rate is tuned so the
-load makes its published velocity from its published barrel, so your barrel
-gives what it physically would; the twist is the standard one unless the
-bullet would be under-stabilised, when a faster one is worked out; and the
-action, feed, trigger and stock come from a preset of that kind of gun scaled
-to the cartridge's recoil, with its gas port (or a blowback's bolt mass, or a
-pistol's recoil spring) tuned until it cycles cleanly. **Performance** shows a
-quick estimate (velocity, energy, chamber pressure against the SAAMI / CIP /
-NATO maximum, recoil, stability, rate of fire) and **What the computer worked
-out** says each of those decisions in plain words. **Fine-tune in Expert mode**
-opens the same gun with every parameter.
+**The toolbar** picks the gun, undoes and redoes, fires, sets how many shots a
+trigger pull fires, and has the **Detail** level, a **Metric / Imperial** switch
+and **Find**. Imperial shows inches, grains, ft/s, ft·lbf, psi, yards and pounds
+everywhere (typed values are read in the units shown); the simulator itself
+stays in SI.
 
-**Target.** A plate downrange (AR500, RHA, mild steel or aluminium armour), or a
-block of ballistic gelatin: its thickness (the
-standard 1/4″ to 1″ plates, or any), distance and angle. The last shot's
-muzzle velocity is flown out to it, and `gun_sim/terminal.py` works out what
-the hit does: **stopped**, **cratered**, **perforated** (with the exit
-velocity and the ballistic limit) or a **ricochet**. A hard core (hardened
-steel, tungsten carbide) penetrates as a rigid body (Forrestal's
-cavity-expansion law), a softer one or a long rod erodes (Alekseevskii–Tate),
-and a lead-core bullet splashes on the face and leaves a crater. Every
-depth is also given in **RHAe**: how much rolled homogeneous armour the round
-gets through, and how much RHA the plate is worth against it. A to-scale
-cross-section shows the hit, and a chart shows penetration against range, so
-you can read off how far out the round gets through the plate, and how far
-out it still craters it (the distance to stay beyond for target longevity).
+**The gun menu** holds a recipe (below) and the library, which is the presets in
+`configs/` and your own guns: five handguns (the Colt M1911A1, Beretta M9, Glock
+17, Colt Anaconda and Colt Single Action Army), three rifles (the M4A1, AKM and
+AK-74), the Mk44 Bushmaster II 30 mm chain gun, six rotary guns (the M134 Minigun,
+M61A1 Vulcan, GAU-8/A Avenger, GSh-6-23, Slostin machine gun and Mauser BK-27
+revolver cannon), six tank guns (the Rh-120 L/55 and L/44, the 2A46M-1 and 2A46M-5,
+the CN120-26/52 and the 75 mm SA 50) and eight examples (a rifle, the same
+cartridge gas-operated, suppressed, roller-delayed and belt-fed, a two-phase grain
+bed, a 7-perforated-grain load and a hollow-point round). **File** opens and saves
+gun `.toml` files, and **Save to My guns** adds the gun to the library.
 
-**Workshop, Expert mode.** Everything about the gun and the shot, one section at a time:
-barrel, cartridge case, projectile, propellant, ignition, action and recoil,
-muzzle device, appearance, shooter, listener and air, plus the solver and sound-model settings under
-*Advanced*. Every value has a
-slider, a number box in friendly units, and a line explaining what it does.
-The sliders reach battleship sizes (bores to 460 mm, shells to 1.5 t, barrels to
-30 m), on a log scale where a range spans decades; a value typed past either end
-widens its slider round it.
-Next to the form is a live WebGL 2 preview of either the **Cartridge** or the
-whole **Rifle** (drag to rotate, wheel to zoom, double-click to reset;
-**Cutaway** shows a half-section). *At a glance* lists numbers derived from
-the inputs: case capacity, the space under the projectile, how full the
-chamber is, loading density, expansion ratio and barrel length. If the space
-under the projectile differs from the solver's `chamber_volume` by more than
-10%, **Use case space as chamber volume** copies it across. Setting
-**Chamber shape** to *case* makes the fluid solver use the case's inside
-directly, and *At a glance* follows it.
+**The panels** are docked in one window: **Gun** on the left, **Results** on the
+right, **Range**, **Cartridge** and **Target** in the middle, and **Analysis**,
+**Study**, **Compare**, **Sound**, **Trajectory** and **Log** along the bottom.
+Drag a panel by its tab to put it anywhere, and the arrangement is remembered. The
+**View** menu switches between the *Design*, *Range*, *Analysis* and *Compare*
+layouts, which give the panels different room, and sets the theme and the size of
+the text. The status bar shows the window's memory, the workers running and the
+frame rate.
 
-Choices that aren't numbers are drop-downs: the chamber shape, the
-propellant **Composition** and **Grain shape** from the library (with a grain
-chosen, χ, λ and μ are worked out from its size and greyed out), the
-projectile's drag model and core material. *Wall friction and heat loss in
-the bore* under *Solver* is a tick box. The projectile can be a
-secant-ogive, hollow-point, cannelured or jacketed round; **Cutaway** shows
-the copper jacket and the lead, steel or copper core as separate materials,
-with the hollow-point cavity cut open.
+| Key | What it does |
+| --- | --- |
+| F5 | fire |
+| Space | hear the last shot again, unless you're typing or moving round with the keyboard |
+| Ctrl+K | find any parameter, gun or action |
+| Ctrl+Z, Ctrl+Y | undo, redo |
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S | open, save, save as |
 
-**Analysis** holds the trajectory (drop, velocity, a range table in MOA and
-mil) and every chart: pressure, velocity, the pressure along the bore, recoil,
-the force on the shooter, the muzzle device's 2D field, and the sound.
+**Recipe.** Build a gun without knowing any interior ballistics: choose **New gun
+from a recipe** from the gun menu, and the **Recipe** section opens at the top of
+the Gun panel. Pick a **cartridge** (grouped as pistol, revolver, intermediate,
+full-power and magnum rifle, heavy machine gun and cannon, and listed by both
+names: *7.62×51mm NATO · .308 Winchester*, *9×19mm Parabellum · 9mm Luger*), a
+**load** (ball, AP, soft point, hollow point, match; hover over one for the
+bullet weight, its velocity and its core), a **gun** (striker-fired, 1911-style or
+DA/SA pistol, pistol-calibre carbine, submachine gun, double- or single-action
+revolver, bolt action, AR-style semi or select fire, AK, gas-piston battle rifle,
+roller-delayed, belt-fed machine gun, chain gun, tank gun; only the ones that take
+the cartridge are offered), and a **barrel length** and muzzle device. The twist
+and the magazine's capacity are automatic unless you set them. The computer does
+the rest (`gun_sim/designer.py`): the case, bullet and bore come from the
+cartridge library (`gun_sim/cartridges.py`, 24 cartridges with their published
+dimensions and service loads); the chamber volume is the case's powder space under
+the seated bullet; the powder's burn rate is tuned so the load makes its published
+velocity from its published barrel, so your barrel gives what it physically would;
+the twist is the standard one unless the bullet would be under-stabilised, when a
+faster one is worked out; and the action, feed, trigger and stock come from a
+preset of that kind of gun scaled to the cartridge's recoil, with its gas port (or
+a blowback's bolt mass, or a pistol's recoil spring) tuned until it cycles cleanly.
+The gun rebuilds as you change the recipe. Results shows what it does (velocity,
+energy, chamber pressure against the SAAMI / CIP / NATO maximum, recoil, stability,
+rate of fire), and the notes under the recipe say each of the computer's decisions
+in plain words. Every parameter is in the same panel, below the recipe. What you
+change there stays on top of the recipe when it rebuilds, as long as it still
+applies: a new cartridge takes off your changes to the old round, and a new kind
+of gun your changes to its working parts. Undo brings them back.
+
+**Gun.** Everything about the gun, one section at a time: barrel, cartridge case,
+projectile, propellant, ignition, action and recoil, trigger, feed, muzzle device,
+appearance, shooter, mount and solver. **Detail** on the toolbar sets how much
+shows: *Essentials* (the 16 fields most what-if questions change), *Standard* (what
+a designer or handloader works with, 143 fields) or *Everything* (all 251, down to
+hammer friction and solver limits). A link at the foot of a section shows more of
+just that section. Fields that do nothing on this gun stay hidden unless you ask
+for them in the **View** menu, and **Filter parameters** finds one by name.
+
+Every number works the same way, in any panel that shows the gun's parameters:
+
+- Click it to type, in any unit: `16 in`, `62 gr`, `1.5 ft + 3 mm`. What you type
+  is read back in the field's own unit as you go. Enter takes it, Tab takes it and
+  moves to the next row, Shift+Tab to the one before, and Esc leaves it as it was.
+- Drag it to scrub. Shift goes faster and Alt slower. Nothing stops you at a usual
+  size, so a gun can reach battleship sizes (bores to 460 mm, shells to 1.5 t,
+  barrels to 30 m).
+- Hover over it for what it does, and what it was before you changed it.
+- Right-click it to put it back, pin it to Results, sweep it or goal seek with it.
+
+A changed row is marked, each section's header counts its changes and its problems,
+and the link beside the gun's origin lists all your changes, to put any of them
+back. Undo goes back through every change, with a name for each.
+
+Choices that aren't numbers are drop-downs: the chamber shape, the propellant
+**Composition** and **Grain shape** from the library (with a grain chosen, χ, λ and
+μ are worked out from its size and their rows go away), the projectile's drag model
+and core material. *Wall friction and heat loss in the bore* under *Solver* is a tick
+box. The projectile can be a secant-ogive, hollow-point, cannelured or jacketed
+round. Setting **Chamber shape** to *case* makes the fluid solver use the case's
+inside directly.
+
+**Results** follows every edit with the quick model, and says so; after a **Fire**
+of the gun as it stands, the same tiles show the full simulation. They give the
+muzzle velocity and energy, the peak pressure (with a recipe, as a share of the
+cartridge's maximum), the time in the barrel and how much of the charge has
+burnt, the recoil, whether the action cycles and how fast, and the stability.
+**Compare from here** makes the gun as it is now the baseline, and each tile then
+shows how far it has moved. If the gun can't be simulated, **Problems** says why and
+offers a fix (`gun_sim/doctor.py`): **Fix this** for one, **Fix all** for the lot,
+all of it undoable. Below the tiles are the parameters you have pinned, **Loading**
+and every number of each model's shot. **Loading** lists numbers derived from the
+inputs: case capacity, the space under the projectile, how full the chamber is,
+loading density, expansion ratio and barrel length. If the space under the projectile
+differs from the solver's `chamber_volume` by more than 10%, **Use the case's space
+as the chamber volume** copies it across. With a *case* chamber, Loading follows it.
+
+**Cartridge.** The round on its own in 3D (drag to rotate, wheel to zoom, double-click
+to reset; the other 3D views work the same way). **Cut in half** shows the powder
+space, the seating depth, the copper jacket and the lead, steel or copper core as
+separate materials, with a hollow point's cavity cut open. **Pull the projectile**
+draws it out of the case.
 
 **Range.** The gun in 3D: a barrel with its chamber, throat, bore
 and crown cut to fit the case, a receiver with an ejection port, the parts of
@@ -187,6 +230,7 @@ case out and a speedloader puts six rounds in; the single action is reloaded
 through its loading gate, turned a chamber at a time while the ejector rod
 punches each case out. **Cock hammer** draws the hammer back (the trigger's
 double-action pull, or the thumb) while the hand turns the next chamber up.
+**Reload** changes the magazine or belt for a full one, or reloads the cylinder.
 
 `[appearance] style` dresses the gun: *rifle* is a sporting stock round a
 turned receiver; *ar15* an aluminium upper and lower with a rail, A-frame
@@ -207,82 +251,127 @@ says: back into the shoulder, pitching muzzle-up about it, and settling again.
 
 1. The firing pin falls.
 2. The projectile moves down the bore along the solver's travel-vs-time
-   curve, in slow motion (the **Slow motion** slider sets how many seconds one
-   simulated millisecond takes). The propellant gas behind it glows as hot as
-   the fluid model says it is (and fades as the bore empties and cools after
-   exit), which you can see with **Cutaway** on. The readout shows time,
-   travel, velocity and breech and base pressure as it goes.
+   curve, in slow motion (with **Real time** off, the slider beside it sets how
+   many seconds one simulated millisecond takes). The propellant gas behind it
+   glows as hot as the fluid model says it is (and fades as the bore empties and
+   cools after exit), which you can see with **Cutaway** on. The readout in the
+   view's corner shows time, travel, velocity and breech and base pressure as it
+   goes.
 3. At muzzle exit, the muzzle flash and smoke appear as the 2D plume solution
    has them (see *Muzzle flash and smoke* below): the gas glows where it is
    hot, so the primary flash, the jet's shock cell and Mach disk, and the
    afterburning fireball come out of the flow rather than being drawn. A
    brake throws them sideways; a suppressor holds them in (look inside with
-   **Cutaway**); a flash hider lets the jet expand before it meets the air. The flash lights the barrel and the smoke, and the readout
-   shows the heat afterburning released. The sound plays at this moment. The
-   **Fire** button waits for the plume (a few seconds) before the shot plays.
+   **Cutaway**); a flash hider lets the jet expand before it meets the air. The
+   flash lights the barrel and the smoke, and the readout shows the heat
+   afterburning released. The sound plays at this moment. **Fire** waits for the
+   plume and the sound (a few seconds) before the shot plays.
 4. The clock ramps up to real time and the smoke cloud carries on from the
    solution: it grows and thins as a puff, rises with its warmth, and whatever
    gas was left in the bore or the device seeps out of the exit.
 5. A manual bolt is worked: it turns up, draws back extracting the spent
    case, which is flung out of the port, then strips a new round from the
    magazine and chambers it. A wisp of smoke leaves the open breech. Turn off
-   **Auto-cycle bolt** to do this yourself with **Cycle bolt**. An automatic
+   **Auto cycle** to do this yourself with **Cycle bolt**. An automatic
    action (gas, blowback, short recoil) instead cycles itself from the action
    simulation, a few milliseconds after exit while the clock is still slowed:
    the bolt unlocks, flies back, throws the case out, hits the rear stop,
    strips the next round and slams home. The readout names each step and shows
    the recoil, muzzle rise and bolt travel. If the action short-strokes, the
    case stays put (or the bolt closes on an empty chamber) and, with
-   **Auto-cycle bolt** on, the bolt is worked by hand to clear it.
-   **Shots** fires several shots per press of **Fire** from a self-loading
-   action or a revolver: an automatic fires them as a burst, each when the
-   simulation has the bolt back in battery; a semi-automatic or a revolver
+   **Auto cycle** on, the bolt is worked by hand to clear it.
+   The shots box on the toolbar fires several shots per press of **Fire** from a
+   self-loading action or a revolver: an automatic fires them as a burst, each when
+   the simulation has the bolt back in battery; a semi-automatic or a revolver
    fires each with a pull of its own, the trigger's `split` apart. Each has its
    own projectile, flash, smoke and ejected case, while the recoil and muzzle
    climb build up. The sound plays at the simulated shot times.
 
-The **Camera** menu chooses between the *Director*, which follows the action,
-and fixed views of the whole rifle, the breech, the projectile or the muzzle.
-**Replay** shows the last shot again without re-simulating. Below the 3D view
-are the result cards for both models (with the recoil impulse, free recoil,
-travel into the shoulder, muzzle rise and, for an automatic action, whether
-it cycled, its cyclic rate, the gas port's discharge coefficient, any warnings,
-and with a muzzle device its push on the gun, peak pressure and the heat it
-took), the sound player, the **Trajectory**
-panel (drop and velocity against range and a range table, for a zero range,
-sight height and crosswind you choose, in the air set in the Sound panel)
-and the charts, including the gun's recoil, bolt travel and muzzle rise, the
-force on the shooter's shoulder and, with a muzzle device, the 2D pressure
-field inside it (a slider steps through the snapshots) and its push on the
-gun. A muzzle device takes a few seconds to solve; the shot and its sound
-share one run.
+The camera menu chooses between the *Director*, which follows the action, and
+fixed views of the whole gun, the breech, the projectile or the muzzle. The
+replay button shows the last shot again without re-simulating, and the pause
+button holds a moment so you can drag round it. The timeline under the view runs
+through the shot as it was shown: drag it back to any moment. Its ticks are what
+the action did, with their names when you hover over them.
 
-Options: `--debug` enables the web inspector (right-click › Inspect), and
-`--browser` serves the same UI to your web browser from a local server
-(127.0.0.1 only) instead of opening a window.
+**Target.** A plate downrange (AR500, RHA, mild steel or aluminium armour), or a
+block of ballistic gelatin: its thickness (the
+standard 1/4″ to 1″ plates, or any), distance and angle. The last shot's
+muzzle velocity is flown out to it, and `gun_sim/terminal.py` works out what
+the hit does: **stopped**, **cratered**, **perforated** (with the exit
+velocity and the ballistic limit) or a **ricochet**. A hard core (hardened
+steel, tungsten carbide) penetrates as a rigid body (Forrestal's
+cavity-expansion law), a softer one or a long rod erodes (Alekseevskii–Tate),
+and a lead-core bullet splashes on the face and leaves a crater. Every
+depth is also given in **RHAe**: how much rolled homogeneous armour the round
+gets through, and how much RHA the plate is worth against it. **What it carries**
+lists the parts of the round and its fuze, fill and tracer, and **What it means**
+says what all that comes to. The hit plays in 3D, with what's left of the
+projectile beside it as it was: **Replay** shows it again, **Cut in half** shows
+the crater, the hole or the wound track from the side, and **Sound** lets you hear
+the plate ring or the block take the hit. A to-scale cross-section shows the hit,
+and a chart shows penetration against range, so you can read off how far out the
+round gets through the plate, and how far out it still craters it (the distance to
+stay beyond for target longevity). For gelatin they show the wound track and the
+energy left by depth.
+
+**Analysis** reads the shot. **Scope** charts any of the channels you tick (pressure,
+velocity, travel, the burn, recoil, the bolt, muzzle rise, the forces, the gas cylinder,
+the hammer) in panes that share a time axis, with a line at muzzle exit. Hover for the
+values at that moment. It can draw the quick model's curves beside the fluid model's
+and shots ticked in Compare behind the current one, and **CSV** saves the ticked
+channels. **Bore** has velocity and the pressure along the bore, and the grain bed;
+**Recoil** the gun and bolt's travel, muzzle rise and the force on the shooter or
+mount; **Muzzle device**, with one fitted, the 2D pressure field inside it (a slider
+steps through the snapshots) and its push on the gun; and **Blast** the sound at the
+listener and the blast by radius. A muzzle device takes a few seconds to solve; the shot
+and its sound share one run.
+
+**Trajectory.** Drop and velocity against range and a range table in MOA and mil,
+for a zero range, sight height and crosswind you choose, in the air set in the
+Sound panel.
+
+**Study** asks what-if questions, each try a simulation of the gun, by the quick
+model or the **Full solver**. **Goal seek** finds the value of a parameter that gives
+an answer (the burn rate that makes 900 m/s, the barrel length for 3000 J, the gas
+port that gives 700 rounds a minute), and **Apply to the gun** takes it. **Sweep** tries
+a range of values of one parameter or two, and charts any of the answers.
+
+**Compare** keeps each Fire of the session, the last 30, side by side. Any of them
+can be drawn behind the current one on the Scope, shown on the Range again, or
+gone back to; pick an A and a B to see which parameters differ. **Log** is what has
+happened, in words.
 
 ### Sound
 
-With **sound** ticked, pressing **Fire** also synthesises what the shot sounds
-like and plays it. There are no recordings or samples: the audio is the
-pressure that the fluid simulation predicts at your ears (see
-[How the sound is made](#how-the-sound-is-made)). In the **Sound** panel you can:
+With **Sound on** ticked in the **Sound** panel, pressing **Fire** also synthesises
+what the shot sounds like and plays it. There are no recordings or samples: the
+audio is the pressure that the fluid simulation predicts at your ears (see
+[How the sound is made](#how-the-sound-is-made)). In the Sound panel you can:
 
-- choose where you stand: at the shooter's cheek, as a spotter, as a bystander,
-  downrange beside the bullet's path, or far away. You can also set any
-  distance, angle, facing, ear and muzzle height and ground type, plus the air
-  temperature, humidity and pressure.
-- choose the surroundings (open field, forest, indoor range, street, valley),
-  hearing protection (plugs, muffs, both), and the number of shots and rate of
-  fire for a burst.
-- pick **Normalised** level (loudest ear at -1 dBFS), or **Calibrated** level
-  (0 dBFS = a fixed dB SPL, so guns and distances compare honestly). A
-  limiter protects your speakers either way.
-- press **Play** or the space bar to hear the shot again.
+- choose where you stand: drag yourself about the pad, a view from above with the
+  gun shooting up it, or pick the shooter's cheek, a spotter, a bystander, downrange
+  beside the bullet's path, or far away. You can also set any distance, angle,
+  facing, ear and muzzle height and ground type, plus the air temperature, humidity
+  and pressure.
+- choose the surroundings (free field, open field, forest, indoor range, street,
+  valley) and hearing protection (plugs, muffs, both). The number of shots in a burst
+  is the shots box on the toolbar, and they play at the times the action simulation
+  gives.
+- pick **Recorded** level (driven into a saturating recorder, as recordings and films
+  of shots sound), **Normalised** (loudest ear at -1 dBFS) or **Calibrated** (0 dBFS =
+  a fixed dB SPL, so guns and distances compare honestly). A limiter protects your
+  speakers either way.
+- turn each part of the shot up, down or off in the mixer: the blast, the crack, the
+  cylinder gap, a suppressor's ring, the action, the drive and the echoes.
+- have the sound slow down with the Range's slow motion (**Stretch**), or keep its
+  real speed.
+- press **Play** or the space bar to hear the shot again, and save it as a WAV.
 
-Changing the listener re-renders in a fraction of a second. The blast
-simulation is cached, and only a change to the gun or the air reruns it
-(about 1.5 s).
+Beside these, **What you'd hear** gives the peak at each ear, the blast at 1 m and
+what arrives when. Changing the listener re-renders in a fraction of a second. The
+blast simulation is cached, and only a change to the gun or the air reruns it (about
+1.5 s).
 
 From the command line, `--sound shot.wav` writes a 48 kHz stereo file:
 
@@ -298,10 +387,11 @@ python -m gun_sim configs/example_rifle.toml --sound shot.wav --listener downran
 
 This installs the build dependencies, runs the tests, and uses PyInstaller
 (configured in [gun_sim.spec](gun_sim.spec)) to produce a single
-`dist\GunSimulator.exe`. The exe needs no Python installation, opens
-straight into the app window (no console), and includes the UI and the
-presets in `configs/`. To build manually, run
-`pip install -e ".[build]"` and then `pyinstaller gun_sim.spec`.
+`dist\GunSimulator.exe`. The exe opens straight into the app window (no console),
+and includes the presets in `configs/` and the fonts it uses. The first shot after
+each build compiles the solvers, which takes a while longer; they are then kept in
+`%LOCALAPPDATA%\GunSimulator\compiled` for as long as the exe stays the same. To
+build manually, run `pip install -e ".[build]"` and then `pyinstaller gun_sim.spec`.
 
 ### Command line
 
@@ -370,7 +460,7 @@ print(result.summary())
   `chamber_volume` (the default), or, with `chamber_shape = "case"`, the inside
   of the cartridge case from the top of its web, up the body, through the
   shoulder and into the neck to the projectile base. The inner wall is the
-  same one the 3D view draws, so the solver and *At a glance* agree.
+  same one the 3D view draws, so the solver and *Loading* in Results agree.
 - **Scheme**: HLLC flux sampled at each moving face, MUSCL reconstruction
   with the van Leer limiter, and two-stage SSP Runge-Kutta time stepping, with
   the projectile advanced in the same stages. It is second order: 50 and 200
@@ -1073,7 +1163,7 @@ What they do:
   heaviest carry it. Incendiaries flash on a hard impact.
 - **In ballistic gelatin** (10 %) the projectile is slowed by its drag and the gel's strength: an
   expanding bullet opens with its impact speed and sheds weight, a slender ball bullet yaws after
-  about 20 calibres and tumbles, and above its construction's speed it fragments. The tab gives
+  about 20 calibres and tumbles, and above its construction's speed it fragments. The Target panel gives
   the depth against the FBI's 12–18 in, the expansion, the weight kept, and the temporary cavity.
 
 ### External ballistics (`gun_sim/exterior.py`)
@@ -1156,7 +1246,7 @@ dynamics, then listen to the pressure. A shot is built from these parts:
    receiver, and the spent case landing on the ground beside the shooter after
    its fall. Their timing and impact energy come from the simulation. How much
    of that energy becomes sound (1e-4) is an assumption.
-9. **Playback** (`ui/static/js/audio.js`). This adds what depends on the
+9. **Playback** (`ui/audio/engine.py`). This adds what depends on the
    surroundings rather than the gun. Each environment is a set of reflecting
    surfaces (a treeline, valley walls, facades), cut into patches. Every patch
    returns the blast at 1 m as thrown in its direction (front, side or rear
@@ -1295,7 +1385,7 @@ The fireball's size and timing look like high-speed footage of unsuppressed
 rifles, but the numbers are only as good as the one-step chemistry and a grid
 a couple of cells across the bore. The smoke's density (how much of the gas
 is particles and condensate) and the glow's brightness are scale factors in
-`volume.js`, not physics.
+`ui/gfx/volume.py`, not physics.
 
 ## Project layout
 
@@ -1310,6 +1400,7 @@ gun_sim/
   revolver.py    a revolver's cylinder (geometry, inertia) and the gas lost through its gap
   feed.py        magazines, belts, a loader's rack and a revolver's cylinder; feed angle and jams
   autoloader.py  tank guns' autoloaders: AZ and MZ carousels, bustle conveyor, oscillating turret
+  rotary.py      rotary guns: Gatling-type multi-barrel guns and revolver cannon
   axisym.py      2D axisymmetric compressible flow solver (face apertures for walls and ports)
   kernels.py     the two flow solvers' inner loops, compiled with Numba
   parallel.py    worker processes, so a shot's separate solves run at the same time
@@ -1323,7 +1414,11 @@ gun_sim/
   terminal.py    terminal ballistics: plates (rigid, eroding, cratering, shatter), RHAe, HEAT, HESH, HE blast and
                  fragments, incendiaries, fuzes; ballistic gelatin
   cartridges.py  library of cartridges (metric and imperial names), their dimensions and loads
-  designer.py    easy mode: builds and tunes a whole gun from a cartridge, a load and a kind of gun
+  designer.py    recipes: builds and tunes a whole gun from a cartridge, a load and a kind of gun
+  doctor.py      every error in a gun, and a fix for each
+  assistants.py  one-click helpers that change a gun: fix problems, tune the action
+  study.py       what-if questions over a gun's parameters: goal seek and sweeps
+  shots.py       the last few fluid shots, remembered so the sound and the plume don't solve them again
   results.py     ShotResult (and MuzzleFlow) containers
   sound/
     settings.py    listener position, atmosphere, presets
@@ -1336,25 +1431,30 @@ gun_sim/
   plotting.py    matplotlib plots
   __main__.py    command-line interface
   ui/
-    app.py       desktop window (pywebview) + the Python bridge the page calls
-    api.py       backend calls shared by the window and the browser fallback
-    server.py    --browser fallback: local HTTP server + JSON API
-    static/      the HTML UI (self-contained, works offline)
-      js/app.js          workshop, range and analysis tabs, results, charts wiring
-      js/easy.js         easy mode: cartridge, load, gun and barrel pickers, performance and notes
-      js/target.js       target tab: steel plate, verdict, cross-section, penetration against range
-      js/units.js        metric and imperial display units
-      js/fields.js       editor sections, slider ranges and help text
-      js/backend.js      pywebview bridge or HTTP, whichever is present
-      js/audio.js        Web Audio playback: reverb, hearing protection, limiter, bursts
-      js/viewer3d/       WebGL 2 renderer, lathe (surface of revolution) mesher,
-                         procedural case/primer/projectile profiles, cartridge viewer,
-                         gun.js (barrel, receiver, bolt, stock), handgun.js (pistol slides and frames,
-                         revolver frames and cylinders), feed.js (magazines, belts, racks), meshops.js,
-                         range.js (the animated shot and recoil),
-                         volume.js (ray-marched plume field, smoke and bore gas)
+    main.py      the window: docking, menus, toolbar, keys, status bar
+    workspace.py the gun being worked on: undo, recipes, the library, settings, the session file
+    session.py   everything that runs the simulator on that gun: the estimate, the doctor, firing, studies
+    jobs.py      background calls whose results land on the UI thread
+    api.py       the backend calls behind the UI; loads no compiled solver itself
+    fields.py    every editable field: its section, level, units and when it applies
+    fieldmeta.py each field's range, whether it spans decades, and one line of help
+    readouts.py  the numbers a shot is read out in, as text
+    units.py     metric and imperial display units, and reading typed values
+    theme.py     colours, fonts and text sizes
+    widgets.py   the shared controls: tiles, segmented buttons, links
+    panels/      gun, results, range, cartridge, target, analysis, study, compare, sound, trajectory,
+                 log, the Ctrl+K palette, and the viewport the 3D views draw into
+    gfx/         renderer.py (OpenGL 3.3 through moderngl), shaders.py,
+                 volume.py (ray-marched plume field, smoke and bore gas), gel.py (the gelatin block)
+    scene/       the 3D models: gun.py (barrel, receiver, bolt, stock), handgun.py (pistol slides and frames,
+                 revolver frames and cylinders), rotary.py with rotary_kit.py and rotary_styles/, feed.py
+                 (magazines, belts, racks), autoloader.py, cartridge.py, lathe.py (surface of revolution
+                 mesher), meshops.py, shapes.py, materials.py, deform.py (crumpling projectiles),
+                 range_view.py (the animated shot and recoil), terminal_view.py (the hit on the target)
+    audio/       engine.py (playback: reverb, hearing protection, limiter, bursts), impact.py (a plate's ring)
 configs/         example gun definitions (shown as presets in the UI)
-tests/           pytest suite (physics checks + UI server API)
+tests/           pytest suite (physics checks, the UI's data and scenes), ui_robot.py (drives the real
+                 window with mouse and keyboard) and golden/ (reference scenes and audio geometry)
 launcher.py      entry script for the exe build
 gun_sim.spec     PyInstaller configuration
 build_exe.ps1    one-command Windows build
@@ -1398,7 +1498,8 @@ build_exe.ps1    one-command Windows build
 - [x] Projectile variants: secant ogive, hollow point, cannelure, jacket/core section
 - [x] Cannon: chain gun, sliding-wedge breech, mount recoil systems, bore evacuator, APFSDS, combustible cases
 - [x] Handguns: single action, DA/SA, double action only and striker-fired triggers, semi-automatic strings, revolvers with cylinder indexing and gap leakage, the hands stance
-- [ ] Richer GUI: side-by-side gun comparison, parameter sweeps, live animation of the bore flow
+- [x] Native desktop UI: side-by-side gun comparison, parameter sweeps, goal seek
+- [ ] Live animation of the bore flow
 
 ## Disclaimer
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import types
 
 import numpy as np
@@ -33,12 +34,58 @@ ENABLED = numba is not None and os.environ.get("GUN_SIM_JIT", "").strip() != "0"
 R_AIR = 287.05  # as axisym.R_AIR
 
 
+def _cache_for_built_app() -> None:
+    """Keep compiled kernels between runs of the built exe.
+
+    Numba's cache goes beside the source file, which a built app doesn't have, and the one-file exe unpacks to a new
+    folder every run. So its cache has a fixed folder of its own, and is good for as long as the exe stays the same.
+    """
+    from numba.core import caching
+
+    folder = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "GunSimulator", "compiled")
+
+    class BuiltApp(caching._CacheLocator):
+        def __init__(self, py_func):
+            self._lineno = py_func.__code__.co_firstlineno
+
+        def get_cache_path(self):
+            return folder
+
+        def get_source_stamp(self):
+            st = os.stat(sys.executable)
+            return st.st_mtime, st.st_size
+
+        def get_disambiguator(self):
+            return str(self._lineno)
+
+        @classmethod
+        def from_function(cls, py_func, py_file):
+            self = cls(py_func)
+            try:
+                self.ensure_cache_path()
+            except OSError:
+                return None
+            return self
+
+    # Numba looks in its own user-wide folder if this hook has moved in another version, which only costs a recompile.
+    impl = getattr(caching, "CacheImpl", None) or getattr(caching, "_CacheImpl", None)
+    if impl is not None:
+        impl._locator_classes.insert(0, BuiltApp)
+
+
+if numba is not None and getattr(sys, "frozen", False):
+    _cache_for_built_app()
+
+
 def _jit(fn=None, parallel=False):
     if fn is None:
         return lambda f: _jit(f, parallel)
     if numba is None:
         return fn
-    return numba.njit(cache=True, nogil=True, error_model="numpy", parallel=parallel)(fn)
+    try:
+        return numba.njit(cache=True, nogil=True, error_model="numpy", parallel=parallel)(fn)
+    except RuntimeError:    # nowhere to keep a cache: compile on every run instead
+        return numba.njit(nogil=True, error_model="numpy", parallel=parallel)(fn)
 
 
 # ---------- quasi-1D bore (fluid.py) ----------
