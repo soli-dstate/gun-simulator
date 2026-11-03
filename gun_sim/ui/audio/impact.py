@@ -22,6 +22,7 @@ from .engine import STREAM_RATE, ShotPlayer, one_pole
 PLATE_MODES = ((5.253, False), (9.084, True), (12.23, False), (20.52, False), (21.6, False), (33.06, False),
                (35.25, False), (38.55, True), (46.2, False), (52.91, False), (59.86, False), (87.8, True))
 NU = 0.3
+MAX_RING = 12.0       # s, the longest a plate rings for: a large thin one would go on for half a minute at its lowest note
 
 
 def plate_sound(p: dict, fs: float = STREAM_RATE) -> tuple[np.ndarray, list]:
@@ -40,19 +41,23 @@ def plate_sound(p: dict, fs: float = STREAM_RATE) -> tuple[np.ndarray, list]:
         w = 1.0 if axi else 0.25 + 0.35 * rnd.random()
         if 25 < f < 16000:
             modes.append((f, w))
-    t60 = min(4.0, max([2.2 / (eta * f) for f, _ in modes] + [0.05]))
-    n = max(1, round((t60 + 0.05) * fs))
-    t = np.arange(n) / fs
-    d = np.zeros(n, dtype=np.float64)
     # Higher modes are driven harder by a shorter blow: weight by the contact's spectrum.
     contact = p.get("contact") or 1e-4
     fc = 1 / max(contact, 2e-6)
-    for f, w in modes:
-        amp = w / math.sqrt(f / modes[0][0]) / (1 + (f / fc) ** 2)
-        decay = 6.9 / (2.2 / (eta * f))     # 1/s, amplitude
+    # Each mode as (frequency, amplitude, 1/s of amplitude decay). It rings until all are 80 dB under the strongest.
+    rings = [(f, w / math.sqrt(f / modes[0][0]) / (1 + (f / fc) ** 2), 6.9 / (2.2 / (eta * f))) for f, w in modes]
+    strongest = max((amp for _, amp, _ in rings), default=1.0)
+    seconds = max([math.log(amp / strongest * 1e4) / decay for _, amp, decay in rings] + [0.05])
+    n = max(1, round(min(seconds, MAX_RING) * fs))
+    t = np.arange(n) / fs
+    d = np.zeros(n, dtype=np.float64)
+    for f, amp, decay in rings:
         d += amp * np.exp(-decay * t) * np.sin(2 * math.pi * f * t + rnd.random() * 6.283)
     peak = float(np.abs(d).max())
     d *= level / (peak or 1.0)
+    # Stopped by MAX_RING or not, it ends at nothing.
+    last = round(0.2 * n)
+    d[n - last:] *= np.cos(0.5 * np.pi * np.arange(1, last + 1) / max(last, 1)) ** 2
     # The click of the contact, and a crunch of tearing steel.
     click = min(n, round(min(0.004, max(3e-4, 3 * contact)) * fs))
     if click:
@@ -73,7 +78,7 @@ def _scatter(count: float, t0: float, t1: float, gain: float, rnd: np.random.Gen
     out = []
     if not n:
         return out
-    t = np.arange(round(0.08 * fs)) / fs
+    t = np.arange(round(0.16 * fs)) / fs      # the slowest of them is 80 dB down by then
     for _ in range(n):
         f1 = 2500 + 6000 * rnd.random()
         f2 = f1 * (1.5 + rnd.random())
@@ -89,7 +94,7 @@ def gel_sound(p: dict, fs: float = STREAM_RATE) -> np.ndarray:
     level = min(1.0, 0.18 + 0.12 * math.log10(max(energy, 1.0)))
     # A bigger cavity swells slower and sounds lower.
     f0 = max(45.0, min(160.0, 9 / max(cavity, 0.01)))
-    n = round(0.35 * fs)
+    n = round(0.9 * fs)      # the rumble is 80 dB down by then
     t = np.arange(n) / fs
     # Thump: a falling sine; slap: noise, low-passed, very short; then a wet rumble.
     thump = np.sin(2 * math.pi * f0 * t * (1 - 0.6 * np.minimum(t / 0.12, 1))) * np.exp(-t / 0.06)

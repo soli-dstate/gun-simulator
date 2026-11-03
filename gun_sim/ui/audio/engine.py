@@ -22,6 +22,9 @@ MIN_RATE, below which a blast would only be a rumble), speeding up as the clock 
 
 The mixer runs Python on the sound card's thread, so a voice has to be cheap. A long burst at full speed is rendered
 ahead into one track per part, so 400 rounds from a rotary gun cost the same as one.
+
+A sound that has started plays out to its end, under whatever comes next and at its own level. Only asking for silence
+ends one early, and that falls away over FADE_OUT rather than stopping dead.
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ MAX_PATCHES = 600     # per surface
 STREAM_RATE = 48000
 BLOCK = 1024          # frames per callback
 MAX_VOICES = 192
+FADE_OUT = 0.08       # s a stopped voice takes to fall DECAY_DB: evenly in dB, as a straight line stays flat through the recorder's drive and then drops
 BURST_TRACK = 6       # shots in a burst from which it is rendered ahead into one track
 IDLE_CLOSE = 30.0     # s of silence before the sound card is let go
 
@@ -627,7 +631,7 @@ def render_track(shot: Shot, mix: Mix, times: tuple) -> Track:
 # ---- the mixer ----
 
 class Voice:
-    __slots__ = ("data", "pos", "step", "target", "part", "start", "stopped", "gain", "done")
+    __slots__ = ("data", "pos", "step", "target", "part", "start", "stopped", "faded", "gain", "done")
 
     def __init__(self, data: np.ndarray, part: str | None, start: int, pos: float = 0.0, step: float = 1.0, gain: float = 1.0):
         self.data = data
@@ -637,7 +641,8 @@ class Voice:
         self.step = step        # samples of `data` per frame
         self.target = step
         self.gain = gain
-        self.stopped = False
+        self.stopped = False    # falls silent if it has started, and never starts if it hasn't
+        self.faded = 0          # frames of that fade so far
         self.done = False
 
 
@@ -682,7 +687,7 @@ class Mixer:
         self.voices: list[Voice] = []
         self.gains: dict[str, float] = {}
         self._shown: dict[str, float] = {}
-        self.scale = 1.0
+        self.scale = 1.0        # the gain of voices of the shot from here on: the last shot's keep theirs while they ring out
         self.recorded = False
         self.drive = 1.0
         self.norm = 1.0
@@ -706,7 +711,6 @@ class Mixer:
     def _level(self, x: np.ndarray) -> np.ndarray:
         """Straight through, or tanh saturation like an overloaded microphone preamp: the peak flattens, everything
         after it comes up. Done at four times the rate, as saturating at the sample rate would alias."""
-        x = x * self.scale
         if self.recorded:
             before = np.vstack((self._prev[None], x[:-1]))
             self._prev = x[-1].copy()
@@ -739,6 +743,16 @@ class Mixer:
         if v.pos >= size - 1:
             v.done = True
 
+    def _fade_voice(self, v: Voice, out: np.ndarray, offset: int, n: int) -> None:
+        """A stopped voice, falling silent. Once it's that far down it's over."""
+        block = np.zeros((n, 2), dtype=np.float32)
+        self._render_voice(v, block, 0, n)
+        length = FADE_OUT * self.fs
+        out[offset:] += block * np.exp(-DECAY_E * (v.faded + np.arange(n)) / length).astype(np.float32)[:, None]
+        v.faded += n
+        if v.faded >= length:
+            v.done = True
+
     def process(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, 2), dtype=np.float32)
         inbox = self.inbox
@@ -755,21 +769,20 @@ class Mixer:
             return out
         self.last_active = time.monotonic()
         buses: dict = {}
-        any_live = False
         for v in self.voices:
-            if v.stopped:
-                continue
             offset = v.start - frame
             if offset >= frames:
-                any_live = True
                 continue
             offset = max(0, offset)
             bus = buses.get(v.part)
             if bus is None:
                 bus = buses[v.part] = np.zeros((frames, 2), dtype=np.float32)
-            self._render_voice(v, bus, offset, frames - offset)
-            any_live = any_live or not v.done
-        self.voices = [v for v in self.voices if not v.stopped and not v.done]
+            if v.stopped:
+                self._fade_voice(v, bus, offset, frames - offset)
+            else:
+                self._render_voice(v, bus, offset, frames - offset)
+        end = frame + frames
+        self.voices = [v for v in self.voices if not v.done and not (v.stopped and v.start >= end)]
         direct = buses.pop(None, None)
         if buses:
             mix = out.copy()
@@ -886,7 +899,7 @@ class ShotPlayer:
 
     def load(self, data: dict, times: list | None = None) -> None:
         """A shot from the synthesize API. Its mix starts rendering right away."""
-        self.stop()
+        self._move_on()
         self.shot = make_shot(data)
         self._apply_level()
         self.prepare(times)
@@ -1008,6 +1021,8 @@ class ShotPlayer:
         if self._pending_play is not None and self.is_ready(self._pending_play.get("times")):
             options, self._pending_play = self._pending_play, None
             self.play(**options)
+        if self._voices:
+            self._voices = [v for v in self._voices if not v.done and not v.stopped]
         if self._stream is not None and not self.mixer.active and time.monotonic() - self.mixer.last_active > IDLE_CLOSE:
             self.close()
 
@@ -1021,11 +1036,25 @@ class ShotPlayer:
                 pass
 
     def stop(self) -> None:
+        """Silence, on request: the shot's sounds fall away over FADE_OUT."""
         self.stop_sync()
         self._pending_play = None
         for v in self._voices:
             v.stopped = True
         self._voices.clear()
+
+    def _release(self, voices: list) -> None:
+        """What has started plays out; what hasn't been heard yet never will be."""
+        frame = self.mixer.frame
+        for v in voices:
+            if v.start > frame:
+                v.stopped = True
+
+    def _move_on(self) -> None:
+        """Something else is about to play, and what's sounding rings out under it."""
+        self.stop_sync()
+        self._pending_play = None
+        self._release(self._voices)
 
     # ---- following the range's clock ----
 
@@ -1055,17 +1084,18 @@ class ShotPlayer:
                      "track": tk, "track_at": None, "track_started": False}
 
     def stop_sync(self) -> None:
+        """Stop following the clock. Its sounds keep the speed they had."""
         sync = self.sync
         if sync is None:
             return
-        for v in sync["voices"]:
-            v.stopped = True
+        self._release(sync["voices"])
         self.sync = None
 
-    def _voice(self, data: np.ndarray, part: str | None, delay: float, pos: float, rate: float, fs: float, gain: float = 1.0) -> Voice:
+    def _voice(self, data: np.ndarray, part: str | None, delay: float, pos: float, rate: float, fs: float) -> Voice:
         m = self.mixer
-        v = Voice(data, part, m.frame + round(delay * m.fs), pos * fs, rate * fs / m.fs, gain)
+        v = Voice(data, part, m.frame + round(delay * m.fs), pos * fs, rate * fs / m.fs, m.scale)
         m.inbox.append(v)
+        self._voices.append(v)
         return v
 
     def sync_to(self, t_sim: float, rate: float) -> None:
@@ -1130,7 +1160,7 @@ class ShotPlayer:
         start = mixer.frame + round(delay * mixer.fs)
 
         def add(data, part, at):
-            v = Voice(data, part, start + round(at * mixer.fs), 0.0, step)
+            v = Voice(data, part, start + round(at * mixer.fs), 0.0, step, mixer.scale)
             mixer.inbox.append(v)
             voices.append(v)
 
@@ -1159,7 +1189,7 @@ class ShotPlayer:
         s = self.shot
         if s is None:
             return
-        self.stop()
+        self._move_on()
         if level:
             self.set_level(**level)
         if not self._open():
@@ -1171,7 +1201,7 @@ class ShotPlayer:
             self._pending_play = {"shots": shots, "rpm": rpm, "times": times}
             return
         self._apply_level()
-        self._voices = self._schedule(self.mixer, s, s.mixes[(self.environment, self.protection)], times, shots, rpm, 0.03)
+        self._voices += self._schedule(self.mixer, s, s.mixes[(self.environment, self.protection)], times, shots, rpm, 0.03)
 
     @property
     def playing(self) -> bool:

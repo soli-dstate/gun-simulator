@@ -31,6 +31,7 @@ import numpy as np
 
 EFFICIENCY_MAX = 0.005
 STROUHAL = 0.2
+TAIL_TAU = (3e-3, 0.1)  # s, how fast the jet's last moments may die away
 # dB re the sphere's average, at degrees from the jet's axis (0 = straight downrange).
 _DIR_DEG = np.array([0.0, 20.0, 35.0, 50.0, 70.0, 90.0, 120.0, 150.0, 180.0])
 _DIR_DB = np.array([3.0, 7.0, 8.0, 6.0, 3.0, 0.0, -3.0, -5.0, -6.0])
@@ -93,10 +94,16 @@ def roar(mf, gun, device, fs: float, p_a: float, c0: float, rho_air: float, seed
     fp = float(np.exp(np.sum(w * np.log(np.maximum(f_peak, 50.0))) / np.sum(w)))
     fp = min(fp, 0.4 * fs)
 
-    end = t[np.nonzero(p_rms >= 1e-3 * p_rms.max())[0][-1]]
-    n = int(math.ceil((end - t[0]) * fs)) + 1
+    # A big bore is still emptying when the record ends: from its last moments, the roar carries on falling at the rate it
+    # was falling, until 100 dB under its peak, rather than stopping dead.
+    last = int(np.nonzero(p_rms >= 1e-3 * p_rms.max())[0][-1])
+    end, level = t[last], p_rms[last]
+    louder = np.nonzero(p_rms >= 2 * level)[0]
+    tau = (end - t[louder[-1]]) / math.log(p_rms[louder[-1]] / level) if louder.size else TAIL_TAU[1]
+    tau = float(np.clip(tau, *TAIL_TAU))
+    n = int(math.ceil((end - t[0] + tau * math.log(level / (1e-5 * p_rms.max()))) * fs)) + 1
     tt = t[0] + np.arange(n) / fs
-    env = np.interp(tt, t, p_rms)
+    env = np.interp(np.minimum(tt, end), t, p_rms) * np.exp(-np.maximum(tt - end, 0.0) / tau)
     env *= np.minimum(1.0, (tt - t[0]) / 5e-5)  # the jet builds up over the first tens of microseconds
 
     rng = np.random.default_rng(seed)

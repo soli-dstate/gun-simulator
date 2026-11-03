@@ -178,6 +178,43 @@ def test_stems_partition_the_mix(gun):
     assert np.max(np.abs(total - snd.left)) < 1e-3 * np.max(np.abs(snd.left))
 
 
+def sudden_stops(left, right, scale, fall_db=24.0, floor_db=-60.0):
+    """Where a stem, as driven into the recorder, falls fall_db within 3 ms and stays down: (ms, dB before, dB after)."""
+    y = np.tanh(10 ** (36 / 20) * np.minimum(np.maximum(np.abs(left), np.abs(right)) * scale, 1.0))
+    hop = 48
+    env = 20 * np.log10(np.maximum(y[: len(y) // hop * hop].reshape(-1, hop).max(axis=1), 1e-12))
+    return [(i, env[i], env[i + 3: i + 23].max()) for i in range(len(env) - 4)
+            if env[i] > floor_db and env[i + 3: i + 23].max() < env[i] - fall_db]
+
+
+@pytest.mark.parametrize("name, preset", [("example_rifle", "shooter"), ("example_rifle", "bystander"), ("m61_vulcan", "bystander"),
+                                          ("mk44_bushmaster_ii", "shooter"), ("colt_saa", "shooter")])
+def test_no_stem_stops_dead(name, preset):
+    """Every sound of the shot dies away. The recorder's drive brings up by 36 dB and more anything that doesn't."""
+    snd = synthesize(Gun.load(RIFLE.parent / f"{name}.toml"), SoundSettings.from_dict({"preset": preset}))
+    scale = 1 / max(np.abs(snd.left).max(), np.abs(snd.right).max())
+    for m in snd.stems:
+        assert not sudden_stops(m["left"], m["right"], scale), m["name"]
+        assert abs(m["left"][-1]) < 1e-6 * m["peak"], m["name"]
+
+
+@pytest.mark.parametrize("name", ["example_rifle", "2a46m5_125_t90"])
+def test_a_distant_blast_lets_go_of_its_drift_gently(name):
+    """The ground leaves a distant blast drifting long after it. A quick end to that is a thump, and a slow one mustn't reach the blast."""
+    snd = synthesize(Gun.load(RIFLE.parent / f"{name}.toml"), SoundSettings.from_dict({"preset": "far"}))
+    m = next(m for m in snd.stems if m["kind"] == "blast")
+    assert max(np.abs(m["left"]).max(), np.abs(m["right"]).max()) > 0.99 * m["peak"]
+    assert np.abs(m["left"][-int(0.02 * snd.sample_rate):]).max() < 3e-4 * m["peak"]
+
+
+def test_a_rifle_blast_ends_later_the_further_it_has_come():
+    """The blast is drawn out on its way, and all of it arrives."""
+    near = synthesize(Gun.load(RIFLE), SoundSettings.from_dict({"preset": "shooter", "action_sounds": False}))
+    far = synthesize(Gun.load(RIFLE), SoundSettings.from_dict({"preset": "far", "action_sounds": False}))
+    length = {k: next(m for m in s.stems if m["kind"] == "blast")["left"].size for k, s in (("near", near), ("far", far))}
+    assert length["far"] > length["near"]
+
+
 def test_echo_feeds(gun):
     """The echo references follow the blast's directivity; the crack source describes a supersonic flight."""
     snd = synthesize(gun, SoundSettings.from_dict({"preset": "shooter"}))

@@ -42,6 +42,11 @@ from .settings import GROUNDS, SoundSettings
 P_REF = 20e-6  # Pa, 0 dB SPL
 OVERSAMPLE = 4
 RING_FRACTION = 0.2  # of (peak device pressure x volume); mechanical.ring then radiates 1e-4 of that. Tuned: ~30 dB under the suppressed blast at the shooter
+# The blast solver stops with the air still moving. From there the pressure dies away at this time constant, until this far
+# down. A stop would be heard as a click: the recorder's drive brings it up. Any longer and the plateau a tank gun's record
+# ends on would hold the recorder flat against its limit, drowning everything else out.
+BLAST_RELEASE = 8e-3  # s
+RELEASE_E = 80 / 8.686  # time constants
 
 
 def spl(p: float) -> float:
@@ -168,11 +173,11 @@ def _physics(gun: Gun, s: SoundSettings) -> _Physics:
                                    s.temperature_k, s.blast_radius, s.blast_cells, mf.exit_time + s.blast_time,
                                    max(2 * bar.bore_diameter, 2.5 * dx), radii)
     start = min(blast.time[0], gap_blast.time[0]) if gap_blast is not None else blast.time[0]
-    t = np.arange(start, blast.time[-1], 1 / fs)
-    fade = np.clip((t[-1] - t) / 3e-3, 0.0, 1.0)  # the record ends; fade rather than cut
-    probes = np.array([propagation.shock_fit(t, np.interp(t, blast.time, p, left=0.0)) * fade for p in blast.pressure])
+    t = np.arange(start, blast.time[-1] + RELEASE_E * BLAST_RELEASE, 1 / fs)
+    release = np.exp(-np.maximum(t - blast.time[-1], 0.0) / BLAST_RELEASE)
+    probes = np.array([propagation.shock_fit(t, np.interp(t, blast.time, p, left=0.0)) * release for p in blast.pressure])
     gap_probes = None if gap_blast is None else np.array(
-        [propagation.shock_fit(t, np.interp(t, gap_blast.time, p, left=0.0)) * fade for p in gap_blast.pressure])
+        [propagation.shock_fit(t, np.interp(t, gap_blast.time, p, left=0.0)) * release for p in gap_blast.pressure])
 
     phys = _Physics(shot, blast, t, probes, ejected, directivity, source_x, gap_probes,
                     -(bar.travel - gap["position"]) if gap_probes is not None else 0.0, float(fire["heat"][-1]))
@@ -231,8 +236,7 @@ def synthesize(gun: Gun, settings: SoundSettings | None = None, burst: int = 1) 
         ipk = int(np.argmax(warped))
         zero = ipk + int(np.argmax(warped[ipk:] < 0))
         stretch = propagation.weak_shock_stretch(wpk, t_u[zero] - ta, rk, r, rho0, c0)
-        local = np.where(t_u >= ta, ta + (t_u - ta) / stretch, t_u)
-        return (r - rk) / c0, np.interp(local, t_u, warped) * (rk / r / stretch)
+        return (r - rk) / c0, _drawn_out(warped, ia, stretch) * (rk / r / stretch)
 
     # Each arrival: a waveform starting at time t0, the path length, the grazing
     # angle if it bounced off the ground, and the direction it travels in at the listener.
@@ -264,8 +268,7 @@ def synthesize(gun: Gun, settings: SoundSettings | None = None, burst: int = 1) 
             ipk = int(np.argmax(p))
             zero = ipk + int(np.argmax(p[ipk:] < 0))
             stretch = propagation.weak_shock_stretch(p.max(), t_u[zero] - t_u[ia], rk, r, rho0, c0)
-            local = np.where(t_u >= t_u[ia], t_u[ia] + (t_u - t_u[ia]) / stretch, t_u)
-            return (r - rk) / c0, np.interp(local, t_u, p) * (rk / r / stretch)
+            return (r - rk) / c0, _drawn_out(p, ia, stretch) * (rk / r / stretch)
 
         from_gap = listener - np.array([phys.gap_x, 0.0, 0.0])
         gap_paths = [("direct", from_gap, None)]
@@ -517,6 +520,13 @@ def _onset(wave: np.ndarray) -> int:
     return int(np.argmax(a >= 0.01 * a.max())) if a.max() > 0 else 0
 
 
+def _drawn_out(p: np.ndarray, start: int, stretch: float) -> np.ndarray:
+    """A waveform with everything from sample `start` on stretched in time, the array growing so none of it is lost."""
+    n = start + int(math.ceil((len(p) - start) * stretch))
+    at = np.arange(n, dtype=np.float64)
+    return np.interp(np.where(at >= start, start + (at - start) / stretch, at), np.arange(len(p), dtype=np.float64), p)
+
+
 def _tube_modes(length: float, radius: float):
     """Modes of a free thin steel tube: bending (beam theory) and the longitudinal half-wave."""
     c_steel = 5100.0
@@ -535,6 +545,14 @@ def _group(name: str) -> str:
     return "muzzle blast" if name == "muzzle jet" else name
 
 
+def _trim(x: np.ndarray, i0: int, i1: int, pad: int) -> np.ndarray:
+    """x[i0:i1], its last `pad` samples faded to nothing, so a track doesn't end on a step however far it's turned up."""
+    y = x[i0:i1].copy()
+    m = min(pad, len(y))
+    y[len(y) - m:] *= np.cos(0.5 * np.pi * np.arange(1, m + 1) / m) ** 2
+    return y
+
+
 def _stems(groups: dict, out, references: dict, rate: int, start: float) -> list:
     """One trimmed left/right track per sound event (direct + ground paths summed).
 
@@ -543,15 +561,26 @@ def _stems(groups: dict, out, references: dict, rate: int, start: float) -> list
     (`reference` is the side one).
     """
     stems = []
+    pad = int(0.020 * rate)
     for name, (sl, sr) in groups.items():
         left, right = out(sl), out(sr)
         env = np.maximum(np.abs(left), np.abs(right))
         peak = float(env.max()) if env.size else 0.0
         if peak <= 0:
             continue
-        idx = np.nonzero(env > 1e-5 * peak)[0]
+        floor = 1e-5 * peak
+        idx = np.nonzero(env > floor)[0]
         i0 = max(0, int(idx[0]) - int(0.002 * rate))
-        i1 = min(len(env), int(idx[-1]) + 1 + int(0.020 * rate))
+        # The ground's and the head's filters leave a blast's negative phase a drift of a few hertz, for seconds after it.
+        # That isn't sound, so the track runs until it changes by less than the floor over k samples, and lets go of what's
+        # left no faster than that: the steepest a cos² fade gets is pi / 2 of the level per fade length. Where the timeline
+        # ends first, the fade starts sooner, though not before the sound itself is over.
+        k = int(0.005 * rate)
+        moving = np.maximum(np.abs(left[k:] - left[:-k]), np.abs(right[k:] - right[:-k]))
+        i1 = int(np.nonzero(moving > floor)[0][-1]) + k + 1
+        over = int(np.nonzero(moving > 1e-3 * peak)[0][-1]) + k + 1
+        fade = max(pad, min(int(0.5 * np.pi * k * float(env[min(i1, len(env) - 1)]) / floor), len(env) - over))
+        i1 = min(len(env), i1 + fade)
         kind = ("blast" if name.startswith("muzzle blast") else "crack" if name.startswith("supersonic")
                 else "device" if name == "suppressor ring" else "gap" if name.startswith("cylinder gap")
                 else "drive" if name.startswith("drive") else "action")
@@ -561,8 +590,8 @@ def _stems(groups: dict, out, references: dict, rate: int, start: float) -> list
             # they themselves die away, or the echoes stop short with them.
             ref_env = np.max([np.abs(v) for v in references.values()], axis=0)
             ref_idx = np.nonzero(ref_env > 1e-5 * float(ref_env.max()))[0] if ref_env.max() > 0 else idx
-            r1 = min(len(ref_env), max(i1, int(ref_idx[-1]) + 1 + int(0.020 * rate)))
-            refs = {k: v[i0:r1] for k, v in references.items()}
-        stems.append(dict(name=name, kind=kind, time=start + i0 / rate, left=left[i0:i1], right=right[i0:i1],
+            r1 = min(len(ref_env), max(i1, int(ref_idx[-1]) + 1 + pad))
+            refs = {k: _trim(v, i0, r1, pad) for k, v in references.items()}
+        stems.append(dict(name=name, kind=kind, time=start + i0 / rate, left=_trim(left, i0, i1, fade), right=_trim(right, i0, i1, fade),
                           peak=peak, reference=refs["side"] if refs else None, references=refs))
     return stems

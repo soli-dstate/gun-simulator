@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import time
 import wave
 from pathlib import Path
 
@@ -103,3 +104,84 @@ def test_impact_sounds():
     assert len(scatter) > 0
     gel = impact.gel_sound({"energy": 800, "cavity": 0.1})
     assert gel.size > 480 and np.isfinite(gel).all()
+
+
+def ends_quietly(x, down_db=60.0):
+    return np.abs(x[-48:]).max() < 10 ** (-down_db / 20) * np.abs(x).max()
+
+
+def test_the_hit_sounds_ring_out():
+    # A large thin plate rings longer than it's allowed to, and still has to end at nothing.
+    big = {"thickness": 0.003, "diameter": 1.0, "modulus": 2.1e11, "density": 7850, "loss": 0.0005, "energy": 3000, "contact": 5e-5, "debris": 30, "seed": 5}
+    ring, scatter = impact.plate_sound(big)
+    assert ring.size / engine.STREAM_RATE > 4.0 and ends_quietly(ring)
+    assert all(ends_quietly(buffer) for buffer, _, _ in scatter)
+    assert ends_quietly(impact.gel_sound({"energy": 800, "cavity": 0.1}))
+
+
+def playing_player(monkeypatch, player):
+    """The shot's player with a mixer of its own, and no sound card."""
+    monkeypatch.setattr(player, "mixer", engine.Mixer(engine.STREAM_RATE))
+    monkeypatch.setattr(player, "_open", lambda: True)
+    monkeypatch.setattr(player, "_voices", [])
+    while player.rendering:
+        time.sleep(0.01)
+    player.set_level(level="recorded")
+    player.play()
+    assert player.is_ready()
+    return player
+
+
+def test_a_new_shot_lets_the_last_one_ring_out(monkeypatch, player):
+    p = playing_player(monkeypatch, player)
+    p.mixer.process(engine.BLOCK * 8)
+    heard = [v for v in p._voices if v.start <= p.mixer.frame]
+    waiting = engine.Voice(np.ones((4800, 2), dtype=np.float32), "action", p.mixer.frame + 48000)
+    p.mixer.inbox.append(waiting)
+    p._voices.append(waiting)
+    p.play()
+    assert heard and not any(v.stopped for v in heard)
+    assert waiting.stopped      # it was never heard, so it never will be
+    for _ in range(40):
+        p.mixer.process(engine.BLOCK)
+    assert waiting not in p.mixer.voices
+    assert any(v in p.mixer.voices for v in heard)
+    assert all(v.pos > 0 for v in heard)
+
+
+def test_every_shot_keeps_the_level_it_started_at(monkeypatch, player):
+    p = playing_player(monkeypatch, player)
+    p.mixer.process(engine.BLOCK)
+    voice = p._voices[0]
+    level = voice.gain
+    assert level == p.mixer.scale
+    p.shot.peak *= 100           # the next gun is far louder, so everything of it is turned down
+    p._apply_level()
+    p.play()
+    p.shot.peak /= 100
+    assert voice.gain == level and p._voices[-1].gain == pytest.approx(level / 100)
+
+
+def test_stop_falls_silent_without_a_step():
+    m = engine.Mixer(engine.STREAM_RATE)
+    m.volume, m.recorded = 1.0, True
+    m.set_drive(36.0)
+    m.makeup = 1.0
+    v = engine.Voice(np.full((480000, 2), 0.5, dtype=np.float32), "blast", 0)
+    m.inbox.append(v)
+    m.process(engine.BLOCK)
+    v.stopped = True
+    blocks = [m.process(engine.BLOCK)[:, 0] for _ in range(int(engine.FADE_OUT * m.fs / engine.BLOCK) + 2)]
+    out = np.concatenate(blocks)
+    assert np.abs(np.diff(out)).max() < 0.03            # no step, even with the recorder holding it flat for a while
+    assert abs(out[-1]) < 1e-6 and v not in m.voices    # and then it's gone
+    assert 0.02 < np.argmax(np.abs(out) < 0.5) / m.fs   # flat for a while, then falling
+
+
+def test_a_stopped_voice_that_never_started_is_dropped():
+    m = engine.Mixer(engine.STREAM_RATE)
+    v = engine.Voice(np.ones((4800, 2), dtype=np.float32), "blast", 48000)
+    m.inbox.append(v)
+    m.process(engine.BLOCK)
+    v.stopped = True
+    assert np.abs(m.process(engine.BLOCK)).max() == 0.0 and not m.voices

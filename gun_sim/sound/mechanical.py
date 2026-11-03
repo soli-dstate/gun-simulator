@@ -52,6 +52,7 @@ SMALL_PART = 1.0   # kg: parts up to this ring with the modes above as they are
 CASE_FALL = 1.45   # m from the port to the ground
 STUB_FALL = 0.6    # m from a cannon's breech into its deflector bag
 ELECTRIC = ("chain", "sliding_wedge", "rotary")   # fired by an electric primer (or a cam): no hammer or striker
+RING_E = 80 / 8.686  # decay times a part rings for, down to 80 dB: the recorder's drive would bring up a shorter one's end
 
 
 def steel(mass: float):
@@ -60,10 +61,16 @@ def steel(mass: float):
     return [(f / k, tau * k, amp) for f, tau, amp in STEEL]
 
 
+def _edges(n: int, fs: float, attack: float, release: float) -> np.ndarray:
+    """Eases a sound of n samples in and out over those times (s), so it doesn't click or stop dead at either end."""
+    i = np.arange(n)
+    return np.minimum(1.0, np.minimum(i / (attack * fs), i[::-1] / (release * fs)))
+
+
 def ring(fs: float, energy: float, modes, seed: int, click: float = 0.3) -> np.ndarray:
     """Pressure (Pa) at 1 m of a part struck with `energy` joules, as a ringing burst."""
     rng = np.random.default_rng(seed)
-    duration = max(m[1] for m in modes) * 5
+    duration = max(m[1] for m in modes) * RING_E
     t = np.arange(int(duration * fs)) / fs
     wave = np.zeros_like(t)
     for f, tau, amp in modes:
@@ -71,7 +78,7 @@ def ring(fs: float, energy: float, modes, seed: int, click: float = 0.3) -> np.n
         wave += amp * np.sin(2 * np.pi * f * t + rng.uniform(0, 2 * np.pi)) * np.exp(-t / tau)
     noise = rng.standard_normal(t.size) * np.exp(-t / 0.0004)
     wave += click * noise
-    wave *= np.minimum(1.0, t / 1e-4)  # 0.1 ms attack
+    wave *= _edges(t.size, fs, 1e-4, 0.1 * duration)  # 0.1 ms attack
     # Radiated energy = efficiency * impact energy, spread over a sphere at 1 m:
     # intensity integral = sum p^2 dt / (rho c) = E_ac / (4 pi).
     e_acoustic = RADIATION_EFFICIENCY * max(energy, 0.0)
@@ -83,6 +90,7 @@ def ring(fs: float, energy: float, modes, seed: int, click: float = 0.3) -> np.n
 MOTOR_SLOTS = 12            # armature slots: the magnetic whine, and the commutator's
 DRIVE_RADIATION = 1e-5      # share of the drive's power radiated as sound (assumed, like RADIATION_EFFICIENCY)
 NO_LOAD_LOSS = 0.1          # share of the rated power the drive spends on itself at free speed
+RUN_DOWN_TAU = 0.04         # s, a chain gun's motor slowing after its cycle, with the power off
 # How the drive's sound splits between the motor's whine, the gears, the chain's links and the brushes.
 DRIVE_SHARES = {"whine": 0.2, "mesh": 0.25, "chain": 0.45, "brushes": 0.1}
 
@@ -100,14 +108,21 @@ def motor(fs: float, t: np.ndarray, q: np.ndarray, gun, track: dict, seed: int =
     a = gun.action
     v_free = track["perimeter"] * a.chain_rate / 60
     f_stall = 4 * a.motor_power / v_free
-    n = int(math.ceil((t[-1] - t[0]) * fs)) + 1
-    tt = t[0] + np.arange(n) / fs
-    qq = np.interp(tt, t, q)
+    m = int(math.ceil((t[-1] - t[0]) * fs)) + 1
+    qq = np.interp(t[0] + np.arange(m) / fs, t, q)
     v = np.maximum(np.gradient(qq, 1 / fs), 0.0)
+    # The chain is held the moment the drive stops, from full speed within a step of the solver, but the motor behind it
+    # runs down from there. (In a burst this falls under the next shot's blast.)
+    moving = np.nonzero(v > 0.05 * v_free)[0]
+    cycle = max(int(moving[-1]) + 1 - int(2e-3 * fs), 1) if moving.size else m
+    fall = np.exp(-np.arange(1, int(RING_E * RUN_DOWN_TAU * fs) + 1) / (RUN_DOWN_TAU * fs))
+    v = np.concatenate((v[:cycle], v[cycle - 1] * fall))
+    n = len(v)
     # Smooth over a millisecond: the solver's steps would otherwise click.
     k = max(1, int(1e-3 * fs))
     v = np.convolve(v, np.ones(k) / k, mode="same")
     power = f_stall * np.maximum(1 - v / v_free, 0.0) * v + NO_LOAD_LOSS * a.motor_power * v / v_free
+    power[cycle:] = power[cycle - 1] * fall ** 2
     p_rms = np.sqrt(RHO_C * DRIVE_RADIATION * power / (4 * math.pi))
 
     # Motor turns per s: the sprocket's, geared up so that free speed is motor_rpm.
@@ -145,14 +160,13 @@ def motor(fs: float, t: np.ndarray, q: np.ndarray, gun, track: dict, seed: int =
     parts["brushes"] = np.fft.irfft(spec, n)
 
     running = v > 0.05 * v_free
+    running[cycle:] = False
     wave = np.zeros(n)
     for name, x in parts.items():
         rms = math.sqrt(np.mean(x[running] ** 2)) if running.any() else 0.0
         if rms > 0:
             wave += x / rms * math.sqrt(DRIVE_SHARES[name])
-    # Ease in and out over a few ms, so it doesn't click where its clock starts and stops.
-    edge = np.minimum(1.0, np.minimum(np.arange(n), np.arange(n)[::-1]) / (3e-3 * fs))
-    return wave * p_rms * edge
+    return wave * p_rms * _edges(n, fs, 3e-3, 0.02)
 
 
 SERVO_RPM = 3000.0          # an electric autoloader's servo motors at their top speed
@@ -220,8 +234,7 @@ def _drive_wave(fs: float, d: dict, rng) -> np.ndarray:
         rms = math.sqrt(np.mean(x[moving] ** 2)) if moving.any() else 0.0
         if rms > 0:
             wave += x / rms * math.sqrt(ENGINE_SHARES[name])
-    edge = np.minimum(1.0, np.minimum(np.arange(n), np.arange(n)[::-1]) / (3e-3 * fs))
-    return wave * p_rms * edge
+    return wave * p_rms * _edges(n, fs, 3e-3, 0.03)
 
 
 def autoloader(fs: float, al: dict, seed: int = 47) -> tuple[float, np.ndarray] | None:
@@ -238,7 +251,8 @@ def autoloader(fs: float, al: dict, seed: int = 47) -> tuple[float, np.ndarray] 
     drives = al.get("drives", [])
     times = [st["start"] for st in al["stages"]] + [e["time"] for e in al["events"]]
     t0 = max(min(times) - 0.05, 0.0)
-    t1 = al["end"] + 0.5
+    rings = [(e["time"], ring(fs, e["energy"], steel(max(e["mass"], 0.05)), seed=seed + k)) for k, e in enumerate(al["events"]) if e["energy"] > 0]
+    t1 = max([al["end"] + 0.5] + [at + len(x) / fs for at, x in rings])
     n = int(math.ceil((t1 - t0) * fs))
     wave = np.zeros(n)
 
@@ -267,9 +281,8 @@ def autoloader(fs: float, al: dict, seed: int = 47) -> tuple[float, np.ndarray] 
         power = max(d["power"] for d in hyd) * load
         edge = np.minimum(1.0, np.minimum(np.arange(m), np.arange(m)[::-1]) / (0.08 * fs))
         add(a, x * np.sqrt(RHO_C * DRIVE_RADIATION * power / (4 * math.pi)) * edge)
-    for k, e in enumerate(al["events"]):
-        if e["energy"] > 0:
-            add(e["time"], ring(fs, e["energy"], steel(max(e["mass"], 0.05)), seed=seed + k))
+    for at, x in rings:
+        add(at, x)
     return t0, wave
 
 
@@ -368,11 +381,11 @@ def rotary(fs: float, rot: dict, events: list, gun, seed: int = 53) -> tuple[flo
         noise_power = np.abs(power) + NO_LOAD_LOSS * rot["motor_power"] * share
     else:
         noise_power = ROTOR_LOSS * rot["inertia"] * w_rated**2 * share**2 + np.abs(power)
-    edge = np.minimum(1.0, np.minimum(np.arange(n), np.arange(n)[::-1]) / (5e-3 * fs))
-    wave *= np.sqrt(RHO_C * DRIVE_RADIATION * noise_power / (4 * math.pi)) * edge
+    wave *= np.sqrt(RHO_C * DRIVE_RADIATION * noise_power / (4 * math.pi)) * _edges(n, fs, 5e-3, 0.04)
     if drive in ("gas", "recoil") and rot.get("starter_energy"):
         # The starter cartridge firing as the trigger is pulled: a sharp crack, and the housing ringing.
-        bang = ring(fs, 0.05 * rot["starter_energy"], steel(5.0), seed=seed + 1, click=3.0)[:n]
+        bang = ring(fs, 0.05 * rot["starter_energy"], steel(5.0), seed=seed + 1, click=3.0)
+        wave = np.concatenate((wave, np.zeros(max(len(bang) - n, 0))))
         wave[: len(bang)] += bang
     return t0, wave
 
