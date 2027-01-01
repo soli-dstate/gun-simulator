@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from pathlib import Path
 
 import numpy as np
 from imgui_bundle import imgui
 from imgui_bundle import icons_fontawesome_6 as icons
 
 from .. import theme, widgets
+from ..scene.custom_model import CustomModel, find
 from ..scene.jsobj import wrap
 from ..scene.range_view import FiringRange
 from ..widgets import text_dim, tooltip
@@ -39,6 +42,9 @@ class RangePanel:
         self.effects = None
         self._effects_scale = None
         self.build_error: str | None = None
+        self._model_name = ""               # the gun's appearance.model, as last looked for
+        self._model_load: dict | None = None    # the one being read: {"done", "model" or "error"}, filled in by its thread
+        self.model_error = ""
         self._gun_revision = -1
         self._built_gun: dict | None = None
         self._pending: tuple | None = None
@@ -99,9 +105,12 @@ class RangePanel:
         """An earlier shot again, from the history."""
         session = self.app.session
         session.current = run
+        session._launch = None      # a shot still being worked out goes to the history, without taking over from this one
         if self.app.ws.settings.sound_on:
             session._start_sound(run.gun, run.burst, None)
-        self.launch(run, session.plume)
+        session.target_stale = True
+        session.run_trajectory()
+        self.launch(run, run.plume)
 
     def replay(self) -> None:
         self.app.session.replay(self.rounds_at_next_shot())
@@ -145,7 +154,8 @@ class RangePanel:
         return layout.muzzleX if layout is not None else None
 
     def wants_frames(self) -> bool:
-        return self._visible_frame >= self.app.frame - 1 and (self._moving or self._pending is not None or self._seek_wanted is not None)
+        return self._visible_frame >= self.app.frame - 1 and (
+            self._moving or self._pending is not None or self._seek_wanted is not None or self._model_load is not None)
 
     def stop_audio(self) -> None:
         self.app.player.stop()
@@ -169,6 +179,46 @@ class RangePanel:
             self.build_error = None
         except Exception as e:      # some dimensions are valid to the simulator and impossible to draw
             self.build_error = f"Can't draw this gun: {e}"
+
+    def _sync_model(self) -> None:
+        """The gun's own 3D model, read on a thread: a big one takes a few seconds."""
+        ws = self.app.ws
+        name = str((ws.gun.get("appearance") or {}).get("model") or "")
+        if name != self._model_name:
+            self._model_name = name
+            self._model_load = None
+            self.model_error = ""
+            self.range.set_custom(None)
+            self.view.dirty = True
+            if name:
+                root = Path(__file__).resolve().parents[3]
+                path = find(name, ws.path.parent if ws.path else None, Path.cwd(), root)
+                if path is None:
+                    self.model_error = f"Can't find the 3D model {name}"
+                else:
+                    load = self._model_load = {"done": False}
+
+                    def read():
+                        try:
+                            load["model"] = CustomModel(path)
+                        except Exception as e:
+                            load["error"] = f"Can't use {path.name}: {e}"
+                        load["done"] = True
+                    threading.Thread(target=read, daemon=True, name="3D model").start()
+        load = self._model_load
+        if load is not None and load["done"]:
+            self._model_load = None
+            self.model_error = load.get("error", "")
+            if "model" in load:
+                try:
+                    self.range.set_custom(load["model"])
+                except Exception as e:
+                    self.model_error = f"Can't line up {name}: {e}"
+            self.view.dirty = True
+
+    def reload_model(self) -> None:
+        """Read the model again, its file or its rig having changed."""
+        self._model_name = ""
 
     def _tick(self, dt: float) -> None:
         r = self.range
@@ -226,6 +276,7 @@ class RangePanel:
     def gui(self) -> None:
         self._visible_frame = self.app.frame
         self._sync_gun()
+        self._sync_model()
         self._tick(imgui.get_io().delta_time)
         self._controls()
         avail = imgui.get_content_region_avail()
@@ -360,7 +411,9 @@ class RangePanel:
         top = view.text_panel(pad, pad, lines) if lines else 0.0
         session = self.app.session
         status = None
-        if self._pending is not None:
+        if self._model_load is not None:
+            status = "Loading the 3D model..."
+        elif self._pending is not None:
             status = "Mixing the sound..."
         elif session.loading_solvers:
             status = "Loading the solvers: the first shot of a session takes a little longer."
@@ -368,7 +421,10 @@ class RangePanel:
             status = "Simulating the shot..."
         if status:
             view.text_panel(pad, pad + top + 6, [(status, theme.u32("accent"))])
-        warnings = list(r.rifle.warnings or [])
+        warnings = list(r.rifle.warnings or []) + ([self.model_error] if self.model_error else [])
+        if r.custom is not None and r.custom.credit and not warnings:
+            view.text_panel(pad, view.size.y - imgui.get_text_line_height_with_spacing() - 14 - pad,
+                            [(f"3D model: {r.custom.credit}", theme.u32("dim", 1.0))])
         if warnings:
             height = (imgui.get_text_line_height_with_spacing()) * len(warnings) + 14
             view.text_panel(pad, view.size.y - height - pad, [(str(w), theme.u32("warn")) for w in warnings])

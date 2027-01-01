@@ -41,6 +41,26 @@ import numpy as np
 P_REF = 20e-6
 MIN_RATE = 0.25       # slowest a stem plays at when it follows the slow motion
 LOOKAHEAD = 0.1       # s (real) of the animation's clock scheduled ahead
+SYNC_SLACK = 0.08     # s (real) the sound may trail the animation, so that a shot is heard from its very start
+LATE_START = 0.05     # s of a sound that may be missed before it starts part-way through instead of from the top
+RISE = 0.005          # s a sound started part-way through takes to come up, so that it doesn't start on a step
+# The recorder's operator rides the level: a shot quieter or louder than this is brought towards it, leaving this share of the
+# difference, so a distant or an echoless shot is still heard and still sounds further off than a close one.
+TARGET_LOUDNESS = -17.0      # dB re full scale, over the loudest LOUDNESS_TIME, before the volume
+LOUDNESS_KEPT = 0.3
+LOUDNESS_TIME = 0.4          # s
+# How far the muzzle blast itself is pushed past full scale. Right by the gun it would be by 36 dB or more, which squares it
+# off into a few ms of flat top: a toy's pop, with none of the crunch. What rings out after it isn't held back.
+BLAST_OVERLOAD = 18.0        # dB
+BLAST_PARTS = ("blast", "device")
+LOUDNESS_SPAN = 3.0          # s of the sound looked at
+# What the ground, the shooter and whatever else is right by the gun scatter of the blast, in any surroundings: the weight of
+# a shot heard from close up. It fades with distance as the blast does, so further off the rest of the echoes bury it.
+NEARBY = {"rt60": 0.35, "energy": 6e-4, "start": 0.002, "lp": (900, 120)}
+# What the ground and the growth along the bullet's path scatter of its crack, as the shock sweeps over them. The shock itself
+# is a fraction of a ms long: with nothing after it, it's a click. Rough ground rounds it off, so what comes back is far
+# duller than it ("soft", Hz): as bright as the crack, it would be a hiss.
+SWEPT = {"rt60": 0.4, "energy": 1.0, "start": 0.0005, "lp": (1500, 200), "soft": 500}
 SIDES = ("front", "side", "rear")
 MAX_ECHO = 10.0       # s, echoes arriving later than this are dropped
 # Every echo and the reverb run on until this far down (dB), so that none stops audibly short even with the recorder's
@@ -53,6 +73,10 @@ MAX_PATCHES = 600     # per surface
 
 STREAM_RATE = 48000
 BLOCK = 1024          # frames per callback
+LATENCY = 0.08        # s buffered ahead: the callback needs Python's lock, which drawing a frame can hold for 15 ms or more
+# Frames mixed at a time on the sound card's thread. NumPy lets go of Python's lock for any operation on over 500 numbers,
+# and getting it back can take a whole frame of the window each time. Pieces this small (x 2 channels) never let go of it.
+CHUNK = 128
 MAX_VOICES = 192
 FADE_OUT = 0.08       # s a stopped voice takes to fall DECAY_DB: evenly in dB, as a straight line stays flat through the recorder's drive and then drops
 BURST_TRACK = 6       # shots in a burst from which it is rendered ahead into one track
@@ -77,35 +101,38 @@ def part_of(stem) -> str:
 
 # Surroundings. Levels are relative to the blast at 1 m, so they keep their real proportion to the direct sound at any
 # listener distance.
-#   tail: diffuse reverb {rt60 s, energy (sum of IR^2), start s, lp: (Hz at start, Hz at end)}
+#   tail: diffuse reverb {rt60 s, energy (sum of IR^2), start s, lp: (Hz at start, Hz at end),
+#           reach: m from the gun by which it has halved. A room's reverb fills it nearly evenly}
 #   echoes: hand-placed reflections, for multiple bounces (flutter between walls):
 #           (delay s, amplitude, smear s, low-pass Hz, "front" | "side" | "rear")
 #   surfaces: reflecting faces in the horizontal plane at muzzle height, from the muzzle: x downrange, y to the left (m).
 #           Each is cut into patches and every patch sends back both the muzzle blast and the bullet's crack, so long
 #           surfaces give rolling echoes. {from, to, refl (pressure reflection 0-1), lp (Hz, surface roughness),
-#           smear (s), blast: False to leave the blast to `echoes`}
+#           smear (s), level: share of that heard as a distinct echo (1 if left out), blast: False to leave the blast to `echoes`}
 #   stop: m downrange where the bullet stops (backstop, hillside), else it flies on
 ENVIRONMENTS = {
     "none": {"label": "Free field (no surroundings)"},
     "open": {
         "label": "Open field, treeline 120 m",
-        "tail": {"rt60": 0.5, "energy": 2e-6, "start": 0.01, "lp": (4000, 1500)},
+        # The ground, grass and trees scatter the blast back all the while. The treeline and the hill are soft and ragged, so
+        # most of what they return is in that tail: as clean echoes they'd be bursts of hiss on their own after a silence.
+        "tail": {"rt60": 2.5, "energy": 1.5e-4, "start": 0.004, "lp": (3000, 700), "reach": 25},
         "surfaces": [
-            {"from": (120, -250), "to": (120, 250), "refl": 0.35, "lp": 3000, "smear": 0.008},
-            {"from": (450, -700), "to": (450, 700), "refl": 0.45, "lp": 1800, "smear": 0.02},  # hillside behind
+            {"from": (120, -250), "to": (120, 250), "refl": 0.35, "lp": 3000, "smear": 0.008, "level": 0.18},
+            {"from": (450, -700), "to": (450, 700), "refl": 0.45, "lp": 1800, "smear": 0.02, "level": 0.012},  # hillside behind
         ],
         "stop": 450,
     },
     "forest": {
         "label": "Forest",
-        "tail": {"rt60": 1.8, "energy": 3e-4, "start": 0.004, "lp": (3000, 600)},
+        "tail": {"rt60": 1.8, "energy": 3e-4, "start": 0.004, "lp": (3000, 600), "reach": 25},
         # Trunks scatter like loose rows of reflectors on every side.
         "surfaces": [{"from": (-200, y), "to": (400, y), "refl": 0.12 if abs(y) < 30 else 0.09, "lp": 2500, "smear": 0.015} for y in (20, -20, 55, -55)],
         "stop": 300,
     },
     "indoor": {
         "label": "Indoor range (concrete)",
-        "tail": {"rt60": 1.1, "energy": 0.15, "start": 0.006, "lp": (9000, 2500)},
+        "tail": {"rt60": 1.1, "energy": 0.15, "start": 0.006, "lp": (9000, 2500), "reach": 100},
         "echoes": [(0.007, 0.12, 0.001, 9000, "side"), (0.011, 0.09, 0.0015, 8000, "side"), (0.016, 0.07, 0.002, 7000, "rear"),
                    (0.024, 0.05, 0.003, 6000, "side"), (0.031, 0.04, 0.004, 5000, "front")],
         # Side walls 3 m out and the backstop at 25 m; the blast is in `echoes`, these return the crack.
@@ -118,7 +145,7 @@ ENVIRONMENTS = {
     },
     "urban": {
         "label": "Street between buildings",
-        "tail": {"rt60": 1.3, "energy": 1e-3, "start": 0.02, "lp": (5000, 1200)},
+        "tail": {"rt60": 1.3, "energy": 1e-3, "start": 0.02, "lp": (5000, 1200), "reach": 40},
         # Flutter between two facades 15 m either side: one round trip every 87 ms.
         "echoes": [(0.044 + 0.0437 * i, 0.03 * 0.72 ** i, 0.004 + 0.002 * i, 6000 - 400 * i, "side") for i in range(10)],
         "surfaces": [{"from": (-150, y), "to": (300, y), "refl": 0.7, "lp": 6000, "smear": 0.003, "blast": False} for y in (15, -15)],
@@ -126,7 +153,7 @@ ENVIRONMENTS = {
     },
     "valley": {
         "label": "Mountain valley",
-        "tail": {"rt60": 1.0, "energy": 2e-5, "start": 0.02, "lp": (3000, 800)},
+        "tail": {"rt60": 1.0, "energy": 2e-5, "start": 0.02, "lp": (3000, 800), "reach": 60},
         "surfaces": [
             {"from": (-800, 250), "to": (1200, 250), "refl": 0.8, "lp": 2200, "smear": 0.025},
             {"from": (-800, -250), "to": (1200, -250), "refl": 0.8, "lp": 2200, "smear": 0.025},
@@ -212,7 +239,7 @@ def blast_echoes(env: dict, geom: dict) -> list[dict]:
                 continue
             gl, gr = pan(p["x"] - lx, p["y"] - ly, geom["facing"])
             out.append({"delay": delay, "amp": amp, "gl": gl, "gr": gr, "smear": surf["smear"], "lp": min(surf["lp"], air_lowpass(d1 + d2)),
-                        "weights": side_weights(p["x"] / d1)})
+                        "weights": side_weights(p["x"] / d1), "level": surf.get("level", 1.0)})
     return out
 
 
@@ -256,7 +283,7 @@ def crack_echoes(env: dict, geom: dict, src: dict | None) -> list[dict]:
                 continue
             gl, gr = pan(p["x"] - lx, p["y"] - ly, geom["facing"])
             out.append({"time": when, "amp": amp, "gl": gl, "gr": gr, "duration": src["kt"][ib] * path ** 0.25, "smear": surf["smear"],
-                        "lp": min(surf["lp"], air_lowpass(d1 + d2))})
+                        "lp": min(surf["lp"], air_lowpass(d1 + d2)), "level": surf.get("level", 1.0)})
     return out
 
 
@@ -377,27 +404,36 @@ def build_irs(env: dict, geom: dict, fs: float, rng: np.random.Generator) -> dic
     """Impulse responses for a set of surroundings, one per reference (front, side, rear): arrays of (n, 2), or None
     where nothing reflects that part of the blast."""
     taps = {side: [] for side in SIDES}   # (delay, left amp, right amp, smear, lp)
+    away = math.hypot(*geom["listener"])
+    reach = (env.get("tail") or {}).get("reach")
+    fall = 1 / (1 + away / reach) if reach else 1.0      # of what isn't worked out from the geometry
     for delay, amp, smear, lp, side in env.get("echoes", ()):
+        amp *= fall
         taps[side].append((delay, amp, amp, smear, lp))
     for e in blast_echoes(env, geom):
         for side in SIDES:
             w = e["weights"][side]
             if w > 0.01:
+                w *= e["level"]
                 taps[side].append((e["delay"], e["amp"] * w * e["gl"], e["amp"] * w * e["gr"], e["smear"], e["lp"]))
     noise = _Noise(rng)
     irs = {}
     for side in SIDES:
         tail = env.get("tail") if side == "side" else None
-        if not tail and not taps[side]:
+        near = NEARBY if side == "side" else None
+        if not near and not taps[side]:
             irs[side] = None
             continue
         echo_end = max((d + (smear + 1 / (2 * math.pi * lp)) * DECAY_E for d, _, _, smear, lp in taps[side]), default=0.0)
         # rt60 is the time to fall 60 dB: run the tail on until DECAY_DB down.
-        length = math.ceil(fs * max(tail["start"] + tail["rt60"] * DECAY_DB / 60 if tail else 0.0, echo_end) + fs * 0.05)
+        length = math.ceil(fs * max(echo_end, *(x["start"] + x["rt60"] * DECAY_DB / 60 for x in (tail, near) if x), 0.0) + fs * 0.05)
         ir = np.zeros((length, 2), dtype=np.float32)
         for ch in range(2):
             h = decaying_tail(length, tail, fs, rng) if tail else np.zeros(length, dtype=np.float32)
+            h *= fall
             add_bursts(h, [(d, ar if ch else al, smear, lp) for d, al, ar, smear, lp in taps[side]], fs, noise)
+            if near:
+                h += decaying_tail(length, near, fs, np.random.default_rng(ch)) / max(1.0, away)
             ir[:, ch] = h
         irs[side] = ir
     return irs
@@ -415,7 +451,7 @@ def render_crack_echoes(env: dict, geom: dict, src: dict | None, fs: float, rng:
     bands: dict[int, np.ndarray] = {}
     for e in echoes:
         n_n = max(2, round(e["duration"] * fs))
-        wave_shape = e["amp"] * (1 - 2 * np.arange(n_n) / (n_n - 1))   # the N-wave
+        wave_shape = e["amp"] * e["level"] * (1 - 2 * np.arange(n_n) / (n_n - 1))   # the N-wave
         band = _band_of(e["lp"])
         buf = bands.get(band)
         if buf is None:
@@ -501,6 +537,56 @@ class Mix:
     buffers: dict                # part: (n, 2)
     stems: dict                  # id(stem): (n, 2), the action's clacks and the drive
     duration: float = 0.0
+    fs: float = 48000.0
+    probe: np.ndarray | None = None     # the start of it as it is without protection, all parts together
+    peak: float = 0.0                   # Pa, the same
+    blast: np.ndarray | None = None     # the muzzle blast's share of probe
+    blast_peak: float = 0.0             # Pa
+    _ride: dict = field(default_factory=dict)
+
+    def hold(self, scale: float, drive: float) -> float:
+        """The most the muzzle blast may be turned up by, recorded at this scale and drive (see BLAST_OVERLOAD)."""
+        return 10 ** (BLAST_OVERLOAD / 20) / max(self.blast_peak * scale * drive, 1e-30)
+
+    def ride(self, scale: float, drive: float) -> float:
+        """The gain that brings this shot, recorded at this scale and drive, towards TARGET_LOUDNESS. It goes in ahead of
+        the recorder, so a sharp crack gains body as it's turned up instead of clipping."""
+        key = (round(math.log10(max(scale, 1e-30)), 4), round(drive, 4))
+        if key not in self._ride:
+            if len(self._ride) > 20:
+                self._ride.clear()
+            self._ride[key] = self._find_ride(scale * drive, math.tanh(drive), self.hold(scale, drive))
+        return self._ride[key]
+
+    def _find_ride(self, drive: float, norm: float, hold: float) -> float:
+        x = self.probe
+        if x is None or not len(x) or not np.abs(x).max() > 0:
+            return 1.0
+        rest = x - self.blast
+        size = fft_size(len(x) + int(LOUDNESS_TIME * self.fs))
+        f = np.fft.rfftfreq(size, 1 / self.fs)
+        # Roughly how loud it's heard: little below 60 Hz, and a little more above 1.5 kHz.
+        weight = ((f / 60) ** 2 / (1 + (f / 60) ** 2) * (1 + 0.58 * (f / 1500) ** 2 / (1 + (f / 1500) ** 2)))[:, None]
+        span = int(LOUDNESS_TIME * self.fs)
+
+        def loudness(db: float) -> float:
+            gain = 10 ** (db / 20)
+            y = rest * gain + self.blast * min(gain, hold)
+            y = np.tanh(y * drive) / norm
+            y = np.fft.irfft(np.fft.rfft(y, size, axis=0) * weight, size, axis=0)
+            power = np.concatenate(((0.0,), np.cumsum((y * y).sum(axis=1))))
+            return 10 * math.log10(float((power[span:] - power[:-span]).max()) / span + 1e-20)
+
+        wanted = TARGET_LOUDNESS + LOUDNESS_KEPT * (loudness(0.0) - TARGET_LOUDNESS)
+        lo, hi = -40.0, 70.0
+        if self.blast_peak > 0:
+            hi = max(0.0, 20 * math.log10(hold))    # with the blast held back, only the rest would go on getting louder
+            if loudness(hi) <= wanted:
+                return 10 ** (hi / 20)
+        for _ in range(9):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if loudness(mid) < wanted else (lo, mid)
+        return 10 ** ((lo + hi) / 40)
 
 
 @dataclass
@@ -569,6 +655,10 @@ def render_base(shot: Shot, name: str, irs: dict, rng: np.random.Generator) -> d
             for side in SIDES:
                 if irs.get(side) is not None:
                     end = max(end, st.time - t0 + (len(st.refs[side]) + len(irs[side])) / fs)
+    cracks = [st for st in shot.acoustic if part_of(st) == "crack" and len(st.left)]
+    swept_time = SWEPT["start"] + SWEPT["rt60"] * DECAY_DB / 60
+    for st in cracks:
+        end = max(end, st.time - t0 + len(st.left) / fs + swept_time)
     if echo:
         end = max(end, echo[0] - t0 + len(echo[1]) / fs)
     length = math.ceil((end + 0.05) * fs)
@@ -588,6 +678,13 @@ def render_base(shot: Shot, name: str, irs: dict, rng: np.random.Generator) -> d
         for side in SIDES:
             if irs.get(side) is not None:
                 _add_at(part("echoes"), convolve(st.refs[side], irs[side]), offset)
+    if cracks:
+        count = math.ceil(swept_time * fs)
+        swept = np.stack([decaying_tail(count, SWEPT, fs, np.random.default_rng(10 + ch)) for ch in range(2)], axis=1)
+        swept = one_pole(swept, math.exp(-2 * math.pi * SWEPT["soft"] / fs)).astype(np.float32)
+        for st in cracks:
+            nearer = max(st.left, st.right, key=lambda x: float(np.abs(x).max()))
+            _add_at(part("crackEchoes"), convolve(nearer, swept), max(0, round((st.time - t0) * fs)))
     if echo:
         _add_at(part("crackEchoes"), echo[1], max(0, round((echo[0] - t0) * fs)))
     return parts
@@ -631,7 +728,7 @@ def render_track(shot: Shot, mix: Mix, times: tuple) -> Track:
 # ---- the mixer ----
 
 class Voice:
-    __slots__ = ("data", "pos", "step", "target", "part", "start", "stopped", "faded", "gain", "done")
+    __slots__ = ("data", "pos", "step", "target", "part", "start", "stopped", "faded", "gain", "rise", "risen", "done")
 
     def __init__(self, data: np.ndarray, part: str | None, start: int, pos: float = 0.0, step: float = 1.0, gain: float = 1.0):
         self.data = data
@@ -643,6 +740,8 @@ class Voice:
         self.gain = gain
         self.stopped = False    # falls silent if it has started, and never starts if it hasn't
         self.faded = 0          # frames of that fade so far
+        self.rise = 0           # frames it takes to come up, if it starts part-way through
+        self.risen = 0
         self.done = False
 
 
@@ -697,7 +796,7 @@ class Mixer:
         self.limiter = Limiter(fs)
         self.direct_limiter = Limiter(fs, -6.0, 8.0)
         self._prev = np.zeros(2, dtype=np.float32)
-        self._frac = (np.arange(1, 5, dtype=np.float32) / 4)[:, None, None]
+        self._frac = (0.25, 0.5, 0.75, 1.0)
         self.last_active = time.monotonic()
 
     @property
@@ -714,8 +813,9 @@ class Mixer:
         if self.recorded:
             before = np.vstack((self._prev[None], x[:-1]))
             self._prev = x[-1].copy()
-            up = before + (x - before) * self._frac   # (4, n, 2)
-            x = np.tanh(self.drive * np.clip(up, -1.0, 1.0)).mean(axis=0) * (self.makeup / self.norm)
+            rise = x - before
+            # One phase at a time, to stay under the size at which NumPy lets go of Python's lock (see CHUNK).
+            x = sum(np.tanh(self.drive * np.clip(before + rise * f, -1.0, 1.0)) for f in self._frac) * (0.25 * self.makeup / self.norm)
         return x * self.volume
 
     def _render_voice(self, v: Voice, out: np.ndarray, offset: int, n: int) -> None:
@@ -753,6 +853,21 @@ class Mixer:
         if v.faded >= length:
             v.done = True
 
+    def _rise_voice(self, v: Voice, out: np.ndarray, offset: int, n: int) -> None:
+        """A voice started part-way through its sound, coming up."""
+        block = np.zeros((n, 2), dtype=np.float32)
+        self._render_voice(v, block, 0, n)
+        out[offset:] += block * np.minimum(1.0, (v.risen + np.arange(n)) / v.rise).astype(np.float32)[:, None]
+        v.risen += n
+        if v.risen >= v.rise:
+            v.rise = 0
+
+    def fill(self, out: np.ndarray) -> None:
+        """process(), in pieces small enough to keep Python's lock throughout: for the sound card's thread."""
+        for i in range(0, len(out), CHUNK):
+            piece = out[i: i + CHUNK]
+            piece[:] = self.process(len(piece))
+
     def process(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, 2), dtype=np.float32)
         inbox = self.inbox
@@ -779,6 +894,8 @@ class Mixer:
                 bus = buses[v.part] = np.zeros((frames, 2), dtype=np.float32)
             if v.stopped:
                 self._fade_voice(v, bus, offset, frames - offset)
+            elif v.rise:
+                self._rise_voice(v, bus, offset, frames - offset)
             else:
                 self._render_voice(v, bus, offset, frames - offset)
         end = frame + frames
@@ -789,6 +906,8 @@ class Mixer:
             for part, bus in buses.items():
                 g1 = self.gains.get(part, 1.0)
                 g0 = self._shown.get(part, g1)
+                most = frames / BLOCK       # a fader takes at least a block to go from nothing to full, however short the pieces
+                g1 = min(max(g1, g0 - most), g0 + most)
                 self._shown[part] = g1
                 if g0 != g1:
                     mix += bus * np.linspace(g0, g1, frames, dtype=np.float32)[:, None]
@@ -859,17 +978,18 @@ class ShotPlayer:
             have.add("action")
         if s.drives:
             have.add("drive")
-        if self.environment != "none":
+        if s.acoustic:
             have.add("echoes")
-            if s.crack_source and ENVIRONMENTS[self.environment].get("surfaces"):
+            if "crack" in have or s.crack_source and ENVIRONMENTS[self.environment].get("surfaces"):
                 have.add("crackEchoes")
         return [k for k in SOUND_PARTS if k in have]
 
     def set_level(self, level: str = "recorded", full_scale_db: float = 150.0, volume: float = 0.8, drive: float = 36.0) -> None:
         """normalized: loudest ear at -1 dBFS (before protection; with a muzzle device, the loudest ear without it).
         calibrated: 0 dBFS = full_scale_db dB SPL, so distances and guns compare.
-        recorded: as normalised, then driven `drive` dB into a saturating recorder, the way recordings and films of shots
+        recorded: full scale is what the gun makes at 1 m (or here, if louder) wherever the listener is, then driven `drive` dB into a saturating recorder, the way recordings and films of shots
         sound: the peak flattens, the body and echoes come up. Hearing protection turns the input down, so it saturates less.
+            A quiet shot is brought up and a loud one down (see TARGET_LOUDNESS).
         """
         self.level = {"level": level, "full_scale_db": full_scale_db, "volume": volume, "drive": drive}
         self._apply_level()
@@ -885,7 +1005,10 @@ class ShotPlayer:
         if level == "calibrated":
             scale = 1 / (P_REF * 10 ** (o["full_scale_db"] / 20)) * 10 ** (prot["gain"] / 20)
         elif level == "recorded":
-            scale = norm * 10 ** (prot["gain"] / 20)
+            # The recorder is set for someone standing by the gun and stays there. Set afresh for every listener it would
+            # be turned up as they walk away, and the echoes with it, until a distant shot was the loudest of all.
+            near = max(self.shot.peak, self.shot.stats.get("near_peak") or 0.0) or 1.0
+            scale = 10 ** (prot["gain"] / 20) / near
         else:
             scale = norm * 10 ** (-1 / 20)
         mixer.set_drive(round(o["drive"]))
@@ -894,6 +1017,19 @@ class ShotPlayer:
         mixer.makeup = 10 ** (-1 / 20)
         mixer.volume = o["volume"]
         mixer.gains.update(self.part_levels)
+
+    def _gain(self, mixer: Mixer, shot: Shot, mix: Mix, part: str = "echoes") -> float:
+        """What this part of a shot is turned up by: the level's own scale, adjusted to what this shot is like here."""
+        level = self.level["level"]
+        if level == "recorded":
+            open_ears = mixer.scale / 10 ** (PROTECTION[self.protection]["gain"] / 20)   # protection has to stay quieter
+            gain = mix.ride(open_ears, mixer.drive)
+            if part in BLAST_PARTS:
+                gain = min(gain, mix.hold(mixer.scale, mixer.drive))    # behind protection it's pushed less to begin with
+            return mixer.scale * gain
+        if level == "normalized" and mix.peak > shot.peak > 0:
+            return mixer.scale * shot.peak / mix.peak       # far off or indoors, the echoes are the loudest of it
+        return mixer.scale
 
     # ---- preparing a shot ----
 
@@ -945,7 +1081,13 @@ class ShotPlayer:
             duration = max((len(b) / fs for b in buffers.values()), default=0.0)
             if len(shot.mixes) >= 3:
                 shot.mixes.pop(next(iter(shot.mixes)))
-            mix = shot.mixes[(name, prot)] = Mix(shot.mix_time, buffers, stems, duration)
+            whole = sum(base.values()) if base else np.zeros((0, 2), dtype=np.float32)
+            blast = sum((base[p] for p in BLAST_PARTS if p in base), np.zeros_like(whole))
+            mix = shot.mixes[(name, prot)] = Mix(shot.mix_time, buffers, stems, duration, fs, whole[: int(LOUDNESS_SPAN * fs)].copy(),
+                                                 float(np.abs(whole).max()) if len(whole) else 0.0,
+                                                 blast[: int(LOUDNESS_SPAN * fs)].copy(), float(np.abs(blast).max()) if len(blast) else 0.0)
+            if shot is self.shot:
+                self._gain(self.mixer, shot, mix)       # worked out here, off the window's thread
         if times is not None and (name, prot, times) not in shot.tracks:
             if len(shot.tracks) >= 2:
                 shot.tracks.pop(next(iter(shot.tracks)))
@@ -986,7 +1128,9 @@ class ShotPlayer:
 
     def _open(self) -> bool:
         if self._stream is not None:
-            return True
+            if self._stream.active:
+                return True
+            self.close()        # its device went away: start again on whatever is there now
         try:
             import sounddevice as sd
         except Exception as e:
@@ -995,16 +1139,18 @@ class ShotPlayer:
 
         def callback(out, frames, _time, _status):
             try:
-                out[:] = self.mixer.process(frames)
-            except Exception:
+                self.mixer.fill(out)
+            except Exception as e:
+                self.error = f"No sound: {e}"
                 out.fill(0)
 
         common = {"samplerate": STREAM_RATE, "channels": 2, "dtype": "float32", "blocksize": BLOCK, "callback": callback}
         attempts = []
         wasapi = wasapi_settings(sd)
         if wasapi:
-            attempts.append({"device": wasapi[0], "extra_settings": wasapi[1], "latency": "low"})
-        attempts.append({"latency": "low"})
+            attempts.append({"device": wasapi[0], "extra_settings": wasapi[1], "latency": LATENCY})
+        attempts.append({"latency": LATENCY})
+        attempts.append({"latency": "high"})
         for extra in attempts:
             try:
                 stream = sd.OutputStream(**common, **extra)
@@ -1036,10 +1182,10 @@ class ShotPlayer:
                 pass
 
     def stop(self) -> None:
-        """Silence, on request: the shot's sounds fall away over FADE_OUT."""
+        """Silence, on request: everything sounding, the hits too, falls away over FADE_OUT."""
         self.stop_sync()
         self._pending_play = None
-        for v in self._voices:
+        for v in (*self._voices, *list(self.mixer.inbox), *self.mixer.voices):
             v.stopped = True
         self._voices.clear()
 
@@ -1081,7 +1227,7 @@ class ShotPlayer:
             events.append({"at": stem.time, "stem": stem})    # once, from before the first shot
         events.sort(key=lambda e: e["at"])
         self.sync = {"shot": s, "environment": self.environment, "protection": self.protection, "events": events, "next": 0, "voices": [], "rate": 1.0,
-                     "track": tk, "track_at": None, "track_started": False}
+                     "track": tk, "track_started": False, "t": 0.0, "frame": None}
 
     def stop_sync(self) -> None:
         """Stop following the clock. Its sounds keep the speed they had."""
@@ -1091,37 +1237,55 @@ class ShotPlayer:
         self._release(sync["voices"])
         self.sync = None
 
-    def _voice(self, data: np.ndarray, part: str | None, delay: float, pos: float, rate: float, fs: float) -> Voice:
+    def _sync_frame(self, sync: dict, t_sim: float, rate: float) -> float:
+        """The mixer's frame at which the clock's t_sim is heard.
+
+        It moves by exactly what the clock did, not by the mixer's own frame count: that goes up a block at a time, which
+        would throw each shot of a burst off by up to 20 ms. Only if the two come apart (the animation was held, or the
+        window stalled) is it set again.
+        """
         m = self.mixer
-        v = Voice(data, part, m.frame + round(delay * m.fs), pos * fs, rate * fs / m.fs, m.scale)
-        m.inbox.append(v)
-        self._voices.append(v)
-        return v
+        now = m.frame + BLOCK       # the block being mixed may be half done
+        frame = sync["frame"]
+        if frame is not None:
+            frame += (t_sim - sync["t"]) / rate * m.fs
+            if not -3 * BLOCK <= frame - now <= SYNC_SLACK * m.fs + 3 * BLOCK:
+                frame = now
+        else:
+            # The clock's first step has already passed the trigger and the muzzle blast. Trail it by that much, or the bang
+            # itself, the first few milliseconds of the sound, would be left out.
+            behind = (t_sim - sync["events"][0]["at"]) / rate if sync["events"] else 0.0
+            frame = now + min(max(behind, 0.0), SYNC_SLACK) * m.fs
+        sync["t"], sync["frame"] = t_sim, frame
+        return frame
 
     def sync_to(self, t_sim: float, rate: float) -> None:
         """The range's clock: t_sim (s since ignition) moving at `rate` simulated s per real s."""
         sync = self.sync
-        if sync is None:
+        if sync is None or rate <= 0:
             return
         s = sync["shot"]
         fs = s.fs
+        m = self.mixer
         play = min(1.0, max(rate, MIN_RATE)) if self.stretch else 1.0
         sync["voices"] = [v for v in sync["voices"] if not v.done]
         if play != sync["rate"]:
             # Sounds already playing slow down or speed up with the clock.
             for v in sync["voices"]:
-                v.target = play * fs / self.mixer.fs
+                v.target = play * fs / m.fs
             sync["rate"] = play
+        frame = self._sync_frame(sync, t_sim, rate)
         horizon = t_sim + LOOKAHEAD * rate
         events = sync["events"]
         key = (sync["environment"], sync["protection"])
+        voices: list[Voice] = []
         while sync["next"] < len(events) and events[sync["next"]]["at"] <= horizon:
             ev = events[sync["next"]]
             mix = s.mixes.get(key)
             if mix is None:
                 break      # still rendering: it starts late, part-way through
-            sources: list = []
             stem = ev.get("stem")
+            at = ev["at"]
             if sync["track"] is not None and play == 1.0 and rate >= 0.999 and (stem is None or stem in s.actions):
                 # The whole burst as one track at full speed. The clacks of the action are in it too.
                 track = s.tracks.get((*key, sync["track"]))
@@ -1131,24 +1295,26 @@ class ShotPlayer:
                 if sync["track_started"]:
                     continue
                 sync["track_started"] = True
-                late = max(0.0, t_sim - track.time)
-                delay = max(0.0, track.time - t_sim) / max(rate, 1e-9)
-                sources = [(part, buffer) for part, buffer in track.buffers.items()]
-            elif stem is None:
-                sources = list(mix.buffers.items())
-                sync["next"] += 1
-                late = max(0.0, t_sim - ev["at"])
-                delay = max(0.0, ev["at"] - t_sim) / max(rate, 1e-9)
+                at = track.time
+                sources = list(track.buffers.items())
             else:
-                sources = [(part_of(stem), mix.stems[id(stem)])]
                 sync["next"] += 1
-                late = max(0.0, t_sim - ev["at"])
-                delay = max(0.0, ev["at"] - t_sim) / max(rate, 1e-9)
+                sources = list(mix.buffers.items()) if stem is None else [(part_of(stem), mix.stems[id(stem)])]
+            start = round(frame + (at - t_sim) / rate * m.fs)
+            late = 0.0
+            if start < m.frame + BLOCK:
+                start = m.frame + BLOCK
+                # A little late, it's heard whole. Much later (its mix wasn't ready), it picks up where the clock is.
+                late = t_sim - at if t_sim - at > LATE_START else 0.0
             for part, buffer in sources:
-                if late * fs >= len(buffer):   # late: the sound loaded after the clock passed it, so start part-way through
+                if late * fs >= len(buffer):
                     continue
-                v = self._voice(buffer, part, delay, late, play, fs)
-                sync["voices"].append(v)
+                v = Voice(buffer, part, start, late * fs, play * fs / m.fs, self._gain(m, s, mix, part))
+                v.rise = round(RISE * m.fs) if late else 0
+                voices.append(v)
+        m.inbox.extend(voices)      # all at once, so the parts of a shot start on the same frame
+        self._voices += voices
+        sync["voices"] += voices
 
     # ---- plain playback ----
 
@@ -1160,9 +1326,7 @@ class ShotPlayer:
         start = mixer.frame + round(delay * mixer.fs)
 
         def add(data, part, at):
-            v = Voice(data, part, start + round(at * mixer.fs), 0.0, step, mixer.scale)
-            mixer.inbox.append(v)
-            voices.append(v)
+            voices.append(Voice(data, part, start + round(at * mixer.fs), 0.0, step, self._gain(mixer, shot, mix, part)))
 
         # A burst from the action simulation plays at its shot times; otherwise evenly at rpm.
         if times is not None and len(times):
@@ -1182,6 +1346,7 @@ class ShotPlayer:
                     add(mix.stems[id(st)], part_of(st), at + st.time - shot.start)
         for st in shot.drives:
             add(mix.stems[id(st)], "drive", st.time - shot.start)
+        mixer.inbox.extend(voices)
         return voices
 
     def play(self, shots: int = 1, rpm: float = 600, times=None, **level) -> None:

@@ -19,7 +19,7 @@ a = Analysis(
         "imgui_bundle.glfw_utils", "glfw",     # for the test robot's --script, which can be pointed at the built exe
     ],
     # matplotlib is only used by the CLI --plot flag.
-    excludes=["matplotlib", "tkinter", "PIL", "pytest", "IPython", "pydantic", "cv2", "OpenGL", "pyglet"],
+    excludes=["matplotlib", "tkinter", "pytest", "IPython", "pydantic", "cv2", "OpenGL", "pyglet"],
 )
 pyz = PYZ(a.pure)
 

@@ -64,6 +64,24 @@ def fly(v0: float, mass: float, diameter: float, rho_air: float, c0: float, x_ma
     return Trajectory(np.array(ts), np.array(xs), np.array(vs))
 
 
+CRACK_MACH = 1.08  # the full N-wave from here up
+
+
+def n_wave_constants(mach, diameter: float, length: float, c0: float, p0: float):
+    """(kp, kt): Whitham's overpressure is kp / b^(3/4) and the N-wave's length kt b^(1/4) at miss distance b.
+
+    The theory is for clearly supersonic flight: at Mach 1 its N-wave grows endlessly long and carries far more sound than
+    the projectile makes. There the shock really fades to nothing, so below CRACK_MACH it does here too, no longer than it
+    was at that speed.
+    """
+    m = np.asarray(mach, dtype=float)
+    m2 = np.maximum(m, CRACK_MACH) ** 2 - 1
+    x = np.clip((m - 1) / (CRACK_MACH - 1), 0.0, 1.0)
+    fade = x * x * (3 - 2 * x)
+    return (0.53 * p0 * m2 ** 0.125 * diameter / length ** 0.25 * fade,
+            1.82 * np.maximum(m, CRACK_MACH) * diameter / (c0 * m2 ** 0.375 * length ** 0.25))
+
+
 @dataclass
 class Crack:
     time: float          # s after muzzle exit
@@ -88,9 +106,10 @@ def crack(traj: Trajectory, listener, c0: float, p0: float, diameter: float, len
     mach = traj.v[i] / c0
     if mach <= 1.0:
         return None
-    m2 = mach * mach - 1
-    dp = 0.53 * p0 * m2 ** 0.125 * diameter / (b ** 0.75 * length ** 0.25)
-    dur = 1.82 * mach * b ** 0.25 * diameter / (c0 * m2 ** 0.375 * length ** 0.25)
+    kp, kt = n_wave_constants(mach, diameter, length, c0, p0)
+    dp, dur = float(kp) / b ** 0.75, float(kt) * b ** 0.25
+    if dp < 0.01:
+        return None     # all but gone at the speed of sound
     direction = np.array([lx - traj.x[i], ly, lz]) / dist[i]
     return Crack(float(arrival[i]), float(dp), float(dur), float(mach), float(b), direction)
 

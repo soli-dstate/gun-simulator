@@ -242,6 +242,17 @@ def test_suppressor_bare_peak_and_ring():
     assert kinds["suppressor ring"] == "device"
     ring = next(m for m in snd.stems if m["name"] == "suppressor ring")
     assert 15 < 20 * math.log10(peak / ring["peak"]) < 45
+    # A knock, not a bell: clamped up and full of baffles, it's 40 dB down within 10 ms.
+    heard = np.abs(ring["left"])
+    start = int(np.argmax(heard > 0.1 * heard.max()))
+    assert heard[start + int(0.010 * snd.sample_rate):].max() < 0.01 * heard.max()
     plain = synthesize(Gun.load(RIFLE), SoundSettings.from_dict({"preset": "shooter"}))
     assert plain.stats["bare_peak"] is None
     assert all(m["name"] != "suppressor ring" for m in plain.stems)
+
+
+def test_the_crack_fades_away_at_the_speed_of_sound():
+    from gun_sim.sound import ballistic
+    kp, kt = ballistic.n_wave_constants(np.array([1.00001, 1.01, 1.04, 1.08, 1.5]), 9e-3, 15e-3, 340.0, 101325.0)
+    assert (np.diff(kp) > 0).all() and kp[0] < 1e-3 * kp[-1]
+    assert kt.max() == kt[0] and kt[0] < 4 * kt[-1]

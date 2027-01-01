@@ -41,6 +41,8 @@ from .settings import GROUNDS, SoundSettings
 
 P_REF = 20e-6  # Pa, 0 dB SPL
 OVERSAMPLE = 4
+TUBE_Q = 12.0  # of a suppressor's ring: about what a bolted-up steel assembly has (assumed); a bare tube's is hundreds
+FREE_TUBE_TAU = 0.03  # s, the ring-down that RING_FRACTION was tuned with
 RING_FRACTION = 0.2  # of (peak device pressure x volume); mechanical.ring then radiates 1e-4 of that. Tuned: ~30 dB under the suppressed blast at the shooter
 # The blast solver stops with the air still moving. From there the pressure dies away at this time constant, until this far
 # down. A stop would be heard as a click: the recorder's drive brings it up. Any longer and the plateau a tank gun's record
@@ -314,7 +316,10 @@ def synthesize(gun: Gun, settings: SoundSettings | None = None, burst: int = 1) 
         vec = listener - at
         r = max(float(np.linalg.norm(vec)), 0.05)
         energy = RING_FRACTION * float(dev.pressure.max()) * math.pi * radius**2 * length
-        wave = mechanical.ring(fs_int, energy, _tube_modes(length, radius), seed=99) / r
+        modes = _tube_modes(length, radius)
+        # What the joints and baffles soak up isn't radiated: the energy goes down with the ring-down time.
+        energy *= modes[0][1] / FREE_TUBE_TAU
+        wave = mechanical.ring(fs_int, energy, modes, seed=99) / r
         arrivals.append(dict(name="suppressor ring", t0=mf.exit_time + r / c0, wave=wave, r=r,
                              grazing=None, direction=vec / r))
 
@@ -420,10 +425,12 @@ def synthesize(gun: Gun, settings: SoundSettings | None = None, burst: int = 1) 
     reference = references["side"]
 
     bare_peak = None
+    near_peak = float(probes[int(np.argmin(np.abs(radii - 1.0)))].max())     # Pa, by the gun: 1 m from its bare muzzle
     if shot.device is not None:
         # The same shot without the device, to show how much it takes off (blast and crack only).
         bare_gun = replace(gun, muzzle_device=replace(gun.muzzle_device, type="none"))
         bare = synthesize(bare_gun, replace(s, action_sounds=False))
+        near_peak = max(near_peak, bare.stats["near_peak"])
         bare_peak = float(max(np.max(np.abs(bare.left)), np.max(np.abs(bare.right))))
 
     stems = _stems(groups, out, references, s.sample_rate, start)
@@ -460,6 +467,7 @@ def synthesize(gun: Gun, settings: SoundSettings | None = None, burst: int = 1) 
         "afterburn": phys.afterburn,
         "jet_peak_frequency": None if roar is None else roar[2],
         "bare_peak": bare_peak,
+        "near_peak": near_peak,
         "listener": [float(v) for v in listener],
         "facing": s.facing,
     }
@@ -502,15 +510,15 @@ def _crack_source(gun: Gun, shot: ShotResult, s: SoundSettings) -> dict | None:
         return None
     idx = np.unique(np.linspace(0, n - 1, min(n, 400)).astype(int))
     m = mach[idx]
-    m2 = m * m - 1
+    kp, kt = ballistic.n_wave_constants(m, d, length, c0, s.pressure)
     return {
         "exit_time": shot.muzzle_flow.exit_time,
         "sound_speed": c0,
         "x": traj.x[idx].tolist(),
         "t": traj.t[idx].tolist(),
         "mach": m.tolist(),
-        "kp": (0.53 * s.pressure * m2**0.125 * d / length**0.25).tolist(),
-        "kt": (1.82 * m * d / (c0 * m2**0.375 * length**0.25)).tolist(),
+        "kp": kp.tolist(),
+        "kt": kt.tolist(),
     }
 
 
@@ -528,12 +536,13 @@ def _drawn_out(p: np.ndarray, start: int, stretch: float) -> np.ndarray:
 
 
 def _tube_modes(length: float, radius: float):
-    """Modes of a free thin steel tube: bending (beam theory) and the longitudinal half-wave."""
+    """Modes of a thin steel tube: bending (beam theory) and the longitudinal half-wave. Hanging free it would ring like a
+    bell, but a suppressor is clamped to the barrel and full of baffles, so each mode dies within a few cycles (TUBE_Q)."""
     c_steel = 5100.0
     f1 = 22.37 / (2 * math.pi) * c_steel * (radius / math.sqrt(2)) / length**2
     ratios = (1.0, 2.76, 5.40, 8.93)
-    modes = [(f1 * k, 0.03 / (1 + 0.5 * i), 1.0 / (1 + 0.3 * i)) for i, k in enumerate(ratios)]
-    modes.append((c_steel / (2 * length), 0.02, 0.5))
+    modes = [(f1 * k, 1.0 / (1 + 0.3 * i)) for i, k in enumerate(ratios)] + [(c_steel / (2 * length), 0.5)]
+    modes = [(f, TUBE_Q / (math.pi * f), amp) for f, amp in modes]
     return [m for m in modes if m[0] < 20000.0]
 
 

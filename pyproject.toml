@@ -8,11 +8,11 @@ version = "0.1.0"
 description = "Customisable gun simulator with fluid-dynamics interior ballistics"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "numba>=0.61", "imgui-bundle>=1.92", "moderngl>=5.10", "sounddevice>=0.5"]
+dependencies = ["numpy>=1.26", "numba>=0.61", "imgui-bundle>=1.92", "moderngl>=5.10", "sounddevice>=0.5", "pillow>=10"]
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8"]
-dev = ["matplotlib>=3.8", "pytest>=8"]
+dev = ["matplotlib>=3.8", "pytest>=8", "glfw>=2.5"]
 build = ["pyinstaller>=6.10"]
 
 [project.scripts]

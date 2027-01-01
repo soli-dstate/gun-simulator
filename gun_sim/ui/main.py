@@ -27,6 +27,7 @@ from .session import Session
 from .workspace import Workspace
 
 TITLE = "Gun Simulator"
+MOD = "Cmd" if sys.platform == "darwin" else "Ctrl"     # ImGui swaps the two on a Mac: its key_ctrl is the Cmd key there
 FILETYPES = ["Gun files (*.toml)", "*.toml", "All files", "*"]
 
 
@@ -110,9 +111,11 @@ class App:
         if args.gun:
             self.open_path(args.gun)
         elif args.preset:
-            self.ws.load_preset(args.preset)
+            self.load_preset(args.preset)
         elif args.fresh or not self.ws.restore_session():
             self.ws.load_preset("example_rifle")
+        if not self.ws.gun:
+            self._start_without(args)
 
     # ---- things any panel can ask for ----
 
@@ -130,6 +133,15 @@ class App:
         except Exception as e:
             self.ws.say(f"Couldn't open {path}: {e}", "bad")
 
+    def _start_without(self, args) -> None:
+        """The gun asked for at the start couldn't be opened: the last session's, or the example, with the reason said last."""
+        reason = self.ws.messages[-1] if self.ws.messages else None
+        if args.fresh or not self.ws.restore_session():
+            self.ws.load_preset("example_rifle")
+        self.ws.path = self.ws.saved = None     # so Save can't write over the file that needs mending
+        if reason:
+            self.ws.say(reason[2], reason[1])
+
     def load_preset(self, key: str) -> None:
         try:
             self.ws.load_preset(key)
@@ -142,6 +154,18 @@ class App:
 
     def open_dialog(self) -> None:
         self._dialog = ("open", pfd.open_file("Open a gun", str(self.ws.user_guns), FILETYPES))
+
+    def model_dialog(self) -> None:
+        self._dialog = ("model", pfd.open_file("Use a 3D model for this gun", str(Path.home()), ["3D models (*.glb)", "*.glb"]))
+
+    def set_model(self, path: str) -> None:
+        """Draw the gun with this .glb file, or with its built-in shapes if path is empty."""
+        ws = self.ws
+        ws.commit()
+        ws.gun.setdefault("appearance", {})["model"] = path
+        ws.revision += 1
+        ws.commit("Use a 3D model" if path else "Remove the 3D model")
+        self.focus_panel("Range")
 
     def save(self) -> None:
         if self.ws.path is None:
@@ -167,6 +191,8 @@ class App:
         result = dialog.result()
         if kind == "open" and result:
             self.open_path(result[0])
+        elif kind == "model" and result:
+            self.set_model(result[0])
         elif kind == "save" and result:
             path = result if result.lower().endswith(".toml") else result + ".toml"
             self.ws.save_file(path)
@@ -268,20 +294,20 @@ class App:
         if imgui.begin_combo("##gun", f"{icons.ICON_FA_GUN}  {ws.title}{' *' if ws.dirty else ''}", imgui.ComboFlags_.height_large):
             self.gun_menu_items()
             imgui.end_combo()
-        widgets.tooltip("Choose a gun to start from. Ctrl+K searches everything.")
+        widgets.tooltip(f"Choose a gun to start from. {MOD}+K searches everything.")
 
         imgui.same_line()
         imgui.begin_disabled(not ws.undo_label)
         if imgui.button(icons.ICON_FA_ROTATE_LEFT):
             self.undo()
         imgui.end_disabled()
-        widgets.tooltip(f"Undo: {ws.undo_label}  (Ctrl+Z)" if ws.undo_label else "Nothing to undo")
+        widgets.tooltip(f"Undo: {ws.undo_label}  ({MOD}+Z)" if ws.undo_label else "Nothing to undo")
         imgui.same_line(0, 2)
         imgui.begin_disabled(not ws.redo_label)
         if imgui.button(icons.ICON_FA_ROTATE_RIGHT):
             self.redo()
         imgui.end_disabled()
-        widgets.tooltip(f"Redo: {ws.redo_label}  (Ctrl+Y)" if ws.redo_label else "Nothing to redo")
+        widgets.tooltip(f"Redo: {ws.redo_label}  ({MOD}+Y)" if ws.redo_label else "Nothing to redo")
 
         imgui.same_line(0, 14)
         running = session.jobs.busy("simulate")
@@ -321,7 +347,7 @@ class App:
         imgui.same_line(0, 10)
         if imgui.button(icons.ICON_FA_MAGNIFYING_GLASS):
             self.palette.open()
-        widgets.tooltip("Find a parameter, a gun or an action. (Ctrl+K)")
+        widgets.tooltip(f"Find a parameter, a gun or an action. ({MOD}+K)")
 
     def gun_menu_items(self) -> None:
         if imgui.selectable(f"{icons.ICON_FA_WAND_MAGIC_SPARKLES}  New gun from a recipe...##recipe", False)[0]:
@@ -343,7 +369,7 @@ class App:
                 self.gun_menu_items()
                 imgui.end_menu()
             imgui.separator()
-            if imgui.menu_item_simple("Open...", "Ctrl+O"):
+            if imgui.menu_item_simple("Open...", f"{MOD}+O"):
                 self.open_dialog()
             if imgui.begin_menu("Open recent", bool(ws.settings.recent)):
                 for path in ws.settings.recent:
@@ -351,12 +377,20 @@ class App:
                         self.open_path(path)
                 imgui.end_menu()
             imgui.separator()
-            if imgui.menu_item_simple("Save", "Ctrl+S"):
+            if imgui.menu_item_simple("Save", f"{MOD}+S"):
                 self.save()
-            if imgui.menu_item_simple("Save as...", "Ctrl+Shift+S"):
+            if imgui.menu_item_simple("Save as...", f"{MOD}+Shift+S"):
                 self.save_as()
             if imgui.menu_item_simple("Save to My guns"):
                 self.save_to_library()
+            imgui.separator()
+            model = (ws.gun.get("appearance") or {}).get("model")
+            if imgui.menu_item_simple("Use a 3D model..."):
+                self.model_dialog()
+            if imgui.menu_item_simple("Reload the 3D model", "", False, bool(model)):
+                self.range_panel.reload_model()
+            if imgui.menu_item_simple("Remove the 3D model", "", False, bool(model)):
+                self.set_model("")
             imgui.separator()
             if imgui.menu_item_simple("Export the charts as CSV..."):
                 self.analysis_panel.export_csv()
@@ -367,12 +401,12 @@ class App:
                 hello_imgui.get_runner_params().app_shall_exit = True
             imgui.end_menu()
         if imgui.begin_menu("Edit"):
-            if imgui.menu_item_simple(f"Undo {ws.undo_label or ''}".strip(), "Ctrl+Z", False, bool(ws.undo_label)):
+            if imgui.menu_item_simple(f"Undo {ws.undo_label or ''}".strip(), f"{MOD}+Z", False, bool(ws.undo_label)):
                 self.undo()
-            if imgui.menu_item_simple(f"Redo {ws.redo_label or ''}".strip(), "Ctrl+Y", False, bool(ws.redo_label)):
+            if imgui.menu_item_simple(f"Redo {ws.redo_label or ''}".strip(), f"{MOD}+Y", False, bool(ws.redo_label)):
                 self.redo()
             imgui.separator()
-            if imgui.menu_item_simple("Find...", "Ctrl+K"):
+            if imgui.menu_item_simple("Find...", f"{MOD}+K"):
                 self.palette.open()
             imgui.separator()
             if imgui.menu_item_simple("Set the baseline to this gun", "", False, self.session.estimate is not None):
@@ -422,7 +456,7 @@ class App:
             imgui.text_unformatted("Click a number to type. It takes any unit: 16 in, 62 gr, 1.5 ft + 3 mm.")
             imgui.text_unformatted("Drag a number to scrub. Shift goes faster and Alt slower.")
             imgui.text_unformatted("Right-click a field to pin, sweep or goal seek it.")
-            imgui.text_unformatted("Ctrl+K finds any parameter, gun or action.")
+            imgui.text_unformatted(f"{MOD}+K finds any parameter, gun or action.")
             imgui.text_unformatted("F5 fires. Space plays the last shot's sound again.")
             imgui.pop_text_wrap_pos()
             imgui.end_menu()
@@ -438,6 +472,9 @@ class App:
             imgui.same_line(0, 14)
         elif session.error:
             widgets.text_color("bad", f"{icons.ICON_FA_TRIANGLE_EXCLAMATION} This gun can't be simulated as it stands. See Problems in Results.")
+            imgui.same_line(0, 14)
+        elif self.ws.messages and self.ws.messages[-1][1] == "bad":
+            widgets.text_color("bad", f"{icons.ICON_FA_TRIANGLE_EXCLAMATION} {self.ws.messages[-1][2]}")
             imgui.same_line(0, 14)
         else:
             widgets.text_dim("Ready")

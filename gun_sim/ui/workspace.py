@@ -270,13 +270,22 @@ class Workspace:
             self._commit_label = ""
             return
         self._undo.append((label or self._commit_label or "Edit", copy.deepcopy(self._committed), copy.deepcopy(self.origin),
-                           self.origin_label, copy.deepcopy(self.recipe)))
+                           self.origin_label, copy.deepcopy(self.recipe), None))
         del self._undo[:-UNDO_LIMIT]
         self._redo.clear()
         self._committed = copy.deepcopy(self.gun)
         self._commit_label = ""
 
-    def _restore(self, gun: dict, origin: dict, label: str, recipe: dict | None) -> None:
+    def _step(self, label: str, file: tuple | None) -> tuple:
+        """Where things stand, for the other stack. file: as in _restore."""
+        return (label, copy.deepcopy(self.gun), copy.deepcopy(self.origin), self.origin_label, copy.deepcopy(self.recipe),
+                None if file is None else (self.path, copy.deepcopy(self.saved)))
+
+    def _restore(self, gun: dict, origin: dict, label: str, recipe: dict | None, file: tuple | None) -> None:
+        """file: (path, as saved there) of the gun when the step goes to another gun, or Save would write this one over the
+        other's file. None for an edit, which stays in the file it's in."""
+        if file is not None:
+            self.path, self.saved = file
         if label != self.origin_label:
             self.structure += 1
         self.gun = gun
@@ -290,18 +299,18 @@ class Workspace:
         self.commit()
         if not self._undo:
             return None
-        label, gun, origin, olabel, recipe = self._undo.pop()
-        self._redo.append((label, copy.deepcopy(self.gun), copy.deepcopy(self.origin), self.origin_label, copy.deepcopy(self.recipe)))
-        self._restore(gun, origin, olabel, recipe)
+        label, gun, origin, olabel, recipe, file = self._undo.pop()
+        self._redo.append(self._step(label, file))
+        self._restore(gun, origin, olabel, recipe, file)
         return label
 
     def redo(self) -> str | None:
         self.commit()
         if not self._redo:
             return None
-        label, gun, origin, olabel, recipe = self._redo.pop()
-        self._undo.append((label, copy.deepcopy(self.gun), copy.deepcopy(self.origin), self.origin_label, copy.deepcopy(self.recipe)))
-        self._restore(gun, origin, olabel, recipe)
+        label, gun, origin, olabel, recipe, file = self._redo.pop()
+        self._undo.append(self._step(label, file))
+        self._restore(gun, origin, olabel, recipe, file)
         return label
 
     @property
@@ -318,7 +327,7 @@ class Workspace:
                 path: Path | None = None, undoable: bool = True, what: str = "Load gun") -> None:
         if undoable and self.gun:
             self.commit()
-            self._undo.append((what, copy.deepcopy(self.gun), copy.deepcopy(self.origin), self.origin_label, copy.deepcopy(self.recipe)))
+            self._undo.append(self._step(what, (self.path, self.saved)))
             del self._undo[:-UNDO_LIMIT]
             self._redo.clear()
         self.gun = copy.deepcopy(gun)

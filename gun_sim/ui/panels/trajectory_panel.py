@@ -6,6 +6,7 @@ import numpy as np
 from imgui_bundle import imgui, implot
 
 from .. import readouts, units, widgets
+from ..session import TRAJECTORY_DEFAULTS
 from ..widgets import text_dim
 
 
@@ -32,9 +33,9 @@ class TrajectoryPanel:
         session = self.app.session
         system = self.app.system
         font = imgui.get_font_size()
-        imperial = system == units.IMPERIAL
-        self._input("Zero", "zero", 91.44 if imperial else 100.0, "length_m", font * 5.5)
-        self._input("Range", "range", 914.4 if imperial else 1000.0, "length_m", font * 5.5)
+        zero, far = TRAJECTORY_DEFAULTS[system]
+        self._input("Zero", "zero", zero, "length_m", font * 5.5)
+        self._input("Range", "range", far, "length_m", font * 5.5)
         self._input("Sight height", "sight", 0.04, "length_mm", font * 5.5)
         self._input("Crosswind", "wind", 0.0, "wind", font * 5.5)
         imgui.new_line()

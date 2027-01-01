@@ -115,6 +115,69 @@ void main() {
 }
 """
 
+# The same light on a surface with pictures: its colour, its roughness (green) and metal (blue), and its relief.
+TEXTURED_VS = """#version 330
+in vec3 a_position;
+in vec3 a_normal;
+in vec2 a_uv;
+in vec4 a_tangent;
+in mat4 a_model;
+uniform mat4 u_viewProj;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_tangent;
+void main() {
+  vec4 world = a_model * vec4(a_position, 1.0);
+  v_world = world.xyz;
+  v_normal = mat3(a_model) * a_normal;
+  v_tangent = vec4(mat3(a_model) * a_tangent.xyz, a_tangent.w);
+  v_uv = a_uv;
+  gl_Position = u_viewProj * world;
+}
+"""
+
+
+def _textured(source: str) -> str:
+    """MESH_FS, its colour and surface from textures."""
+    def swap(old: str, new: str) -> None:
+        nonlocal source
+        if source.count(old) != 1:
+            raise AssertionError(f"MESH_FS has changed: {old!r}")
+        source = source.replace(old, new)
+
+    for name in ("color", "metallic", "roughness"):
+        source = source.replace(f"u_{name}", f"s_{name}")
+    swap("uniform vec3 s_color;", "uniform vec3 u_color;")
+    swap("uniform float s_metallic;", "uniform float u_metallic;")
+    swap("uniform float s_roughness;", """uniform float u_roughness;
+in vec2 v_uv;
+in vec4 v_tangent;
+uniform sampler2D u_colorMap;
+uniform sampler2D u_surfaceMap;
+uniform sampler2D u_normalMap;
+uniform bool u_cutout;""")
+    # A game model's surfaces aren't always closed, so a back face is only a cut one while there's a cut.
+    swap("  if (!gl_FrontFacing) {", """  vec4 texel = texture(u_colorMap, v_uv);
+  if (u_cutout && texel.a < 0.4) discard;
+  vec3 s_color = u_color * pow(texel.rgb, vec3(2.2));
+  vec3 surface = texture(u_surfaceMap, v_uv).rgb;
+  float s_roughness = clamp(u_roughness * surface.g, 0.06, 1.0);
+  float s_metallic = clamp(u_metallic * surface.b, 0.0, 1.0);
+
+  if (!gl_FrontFacing && !u_cutout && u_clipPlane != vec4(0.0)) {""")
+    swap("  vec3 N = normalize(v_normal);", """  vec3 N = normalize(v_normal);
+  if (!gl_FrontFacing) N = -N;
+  if (dot(v_tangent.xyz, v_tangent.xyz) > 0.0) {
+    vec3 T = normalize(v_tangent.xyz - N * dot(N, v_tangent.xyz));
+    vec3 relief = texture(u_normalMap, v_uv).xyz * 2.0 - 1.0;
+    N = normalize(T * relief.x + cross(N, T) * v_tangent.w * relief.y + N * relief.z);
+  }""")
+    return source
+
+
+TEXTURED_FS = _textured(MESH_FS)
+
 BACKGROUND_VS = """#version 330
 const vec2 P[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
 out vec2 v_uv;

@@ -86,15 +86,16 @@ def drag(x0, y0, x1, y1, steps=8, b=0):
 
 def key(k, ctrl=False, shift=False):
     io = imgui.get_io()
+    command = imgui.Key.mod_super if io.config_mac_osx_behaviors else imgui.Key.mod_ctrl     # ImGui swaps them on a Mac
     if ctrl:
-        io.add_key_event(imgui.Key.mod_ctrl, True)
+        io.add_key_event(command, True)
     if shift:
         io.add_key_event(imgui.Key.mod_shift, True)
     io.add_key_event(k, True)
     yield from wait(2)
     io.add_key_event(k, False)
     if ctrl:
-        io.add_key_event(imgui.Key.mod_ctrl, False)
+        io.add_key_event(command, False)
     if shift:
         io.add_key_event(imgui.Key.mod_shift, False)
     yield from wait(2)
@@ -472,7 +473,7 @@ def step(app, frame):
         if glfw.get_window_attrib(state["window"], glfw.VISIBLE):
             glfw.hide_window(state["window"])
         # A hidden window can stay its thread's active one, and then GLFW keeps adding the real cursor.
-        if glfw.get_window_attrib(state["window"], glfw.FOCUSED):
+        if os.name == "nt" and glfw.get_window_attrib(state["window"], glfw.FOCUSED):
             import ctypes
             ctypes.windll.user32.SetActiveWindow(None)
             ctypes.windll.user32.SetFocus(None)

@@ -32,6 +32,15 @@ def test_the_window_draws(has_window, tmp_path):
     assert picture.stat().st_size > 20000       # a picture of something, not of nothing
 
 
+def test_a_gun_file_that_cant_be_read_doesnt_stop_the_app(has_window, tmp_path):
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[propellant]\ngrain_length = 1.0  e-3\n")
+    picture = tmp_path / "window.png"
+    done = app(tmp_path, str(bad), "--shot", str(picture), "--frames", "20", timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert picture.stat().st_size > 20000
+
+
 def test_the_app_with_a_real_mouse_and_keyboard(has_window, tmp_path):
     robot = Path(__file__).parent / "ui_robot.py"
     done = app(tmp_path, "--fresh", "--preset", "example_rifle", "--script", str(robot))

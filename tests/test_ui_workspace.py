@@ -144,3 +144,23 @@ def test_saving_to_the_library_lists_the_gun(ws):
     ws.refresh_library()
     listed = [row for rows in ws.library().values() for row in rows]
     assert any("My rifle" in str(row) for row in listed)
+
+
+def test_undo_goes_back_to_the_file_too(tmp_path):
+    """Or Save would write the gun it went back to over the file that was opened after it."""
+    w = Workspace(tmp_path / "data")
+    w.load_preset("example_rifle")
+    other = tmp_path / "other.toml"
+    w.load_preset("glock_17")
+    w.save_file(other)
+    saved = other.read_text(encoding="utf8")
+    w.load_preset("example_rifle")
+    w.load_file(other)
+    w.undo()
+    assert w.path is None and w.title == w.presets["example_rifle"]["name"]
+    w.redo()
+    assert w.path == other and not w.dirty
+    w.set("barrel.travel", 0.2)
+    w.commit()
+    w.undo()            # an edit stays in its file
+    assert w.path == other and other.read_text(encoding="utf8") == saved

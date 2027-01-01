@@ -788,8 +788,12 @@ class Appearance:
     one-piece grip. Rotary guns (action.type "rotary"): "rotary" a plain barrel
     cluster or drum in a receiver, and the models of the presets, "m134" (the
     Minigun), "m61" (the Vulcan), "gau8" (the Avenger), "gsh623", "slostin" and
-    "bk27"."""
+    "bk27".
+
+    model is a 3D model of the gun's own (a .glb file) to draw in its place, as a full path or from the gun file's folder
+    (gun_sim/ui/scene/custom_model.py)."""
     style: str = "rifle"
+    model: str = ""
 
 
 @dataclass
@@ -919,6 +923,8 @@ class Gun:
         self._validate_mount()
         self._validate_evacuator()
         self._validate_cylinder()
+        if not isinstance(self.appearance.model, str):
+            raise ValueError("appearance.model must be the name of a .glb file")
         if self.appearance.style not in STYLES:
             raise ValueError(f"appearance.style must be one of {", ".join(STYLES)}, not {self.appearance.style!r}")
         c = self.case

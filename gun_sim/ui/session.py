@@ -25,6 +25,9 @@ DOCTOR_DELAY = 0.3    # s after a bad edit before the assistant looks for a fix
 RESOUND_DELAY = 0.25  # s after a change to the sound settings before it is resynthesised
 IDLE_LANES = 300.0    # s before an idle worker is let go
 HISTORY = 30
+PLUMES = 5            # runs that keep their flash and smoke, which are large
+
+TRAJECTORY_DEFAULTS = {"metric": (100.0, 1000.0), "imperial": (91.44, 914.4)}   # m: zero and range, 100 and 1000 of either unit
 
 OK_STATUS = ("cycled", "manual", "fired", "breech opened")
 
@@ -45,6 +48,8 @@ class Run:
     headline: dict             # the same keys as an estimate
     note: str = ""
     baseline: bool = False
+    revision: int = -1         # the workspace's when it was fired
+    plume: dict | None = field(default=None, repr=False)   # its flash and smoke: only the latest runs keep theirs
     _arrays: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -119,7 +124,6 @@ class Session:
         self._launch: dict | None = None
         self._sound_gun: dict | None = None
         self._resound_at: float | None = None
-        self.fired_revision = -1
         self.loading_solvers = False
 
         # Hooks for the panels that show a shot.
@@ -138,6 +142,11 @@ class Session:
         self._sweep_cancel: threading.Event | None = None
 
         self._reap_at = time.monotonic() + 60
+
+    @property
+    def fired_revision(self) -> int:
+        """The workspace's revision the current run was fired at."""
+        return self.current.revision if self.current is not None else -1
 
     # ---- each frame ----
 
@@ -279,7 +288,15 @@ class Session:
         self._resound_at = time.monotonic() + RESOUND_DELAY
 
     def _resynthesize(self) -> None:
-        if self.current is None or not self.ws.settings.sound_on:
+        if not self.ws.settings.sound_on:
+            return
+        launch = self._launch
+        if launch is not None:
+            # A shot is on its way, and a new sound takes the place of the one it's waiting for: make it that shot's.
+            launch["waiting"].add("sound")
+            self._start_sound(launch["gun"], launch["burst"], launch["id"])
+            return
+        if self.current is None:
             return
         self._start_sound(self.current.gun, self.current.burst, None)
 
@@ -321,9 +338,10 @@ class Session:
         blowdown, ambient = sound["blast_time"], sound["pressure"]
         burst = self.burst(gun)
         rounds = self.rounds_at_next_shot()
-        self.fired_revision = ws.revision
+        revision = ws.revision
         self.loading_solvers = not parallel.is_warm("bore")
 
+        self._resound_at = None     # this shot's sound has the new settings already
         waiting = {"run"}
         if s.sound_on:
             waiting.add("sound")
@@ -336,13 +354,13 @@ class Session:
             self.plume = None
             self.jobs.start("plume", api.plume_field, {"gun": gun, "blowdown": blowdown, "ambient_pressure": ambient},
                             done=lambda p: self._plume_ready(fire_id, p), failed=lambda e: self._plume_failed(fire_id, e), label="Muzzle flash")
-        self._launch = {"id": fire_id, "waiting": waiting, "run": None}
+        self._launch = {"id": fire_id, "waiting": waiting, "run": None, "gun": gun, "burst": burst}
 
         request = {"gun": gun, "models": list(s.models) or ["fluid"], "burst": burst, "rounds": rounds, "blowdown": blowdown, "ambient_pressure": ambient}
 
         def done(out):
             self.loading_solvers = False
-            run = self._add_run(gun, out, burst)
+            run = self._add_run(gun, out, burst, revision)
             if self._launch and self._launch["id"] == fire_id:
                 self._launch["run"] = run
             self._part_ready(fire_id, "run")
@@ -372,13 +390,16 @@ class Session:
         launch["waiting"].discard(part)
         if not launch["waiting"] and launch["run"] is not None:
             self._launch = None
+            launch["run"].plume = self.plume
+            for old in self.runs[:-PLUMES]:
+                old.plume = None
             if self.on_launch:
                 self.on_launch(launch["run"], self.plume)
 
-    def _add_run(self, gun: dict, out: dict, burst: int) -> Run:
+    def _add_run(self, gun: dict, out: dict, burst: int, revision: int = -1) -> Run:
         results = out["results"]
         main = next((r for r in results if r["model"] == "fluid"), results[0])
-        run = Run(self._next_run, time.time(), gun.get("name", "Gun"), gun, results, out["travel"], burst, headline_of(main, gun))
+        run = Run(self._next_run, time.time(), gun.get("name", "Gun"), gun, results, out["travel"], burst, headline_of(main, gun), revision=revision)
         self._next_run += 1
         self.runs.append(run)
         del self.runs[:-HISTORY]
@@ -401,7 +422,7 @@ class Session:
         action = main.get("action")
         if not action or rounds is None or (action.get("rounds") or [None])[0] == rounds:
             if self.on_launch:
-                self.on_launch(run, self.plume)
+                self.on_launch(run, run.plume)
             return True
         sound = self.sound_settings()
 
@@ -409,7 +430,7 @@ class Session:
             main["action"] = fresh
             run._arrays.clear()
             if self.on_launch:
-                self.on_launch(run, self.plume)
+                self.on_launch(run, run.plume)
 
         self.jobs.start("cycle", api.cycle, {"gun": run.gun, "model": main["model"], "burst": run.burst, "rounds": rounds,
                                              "blowdown": sound["blast_time"], "ambient_pressure": sound["pressure"]},
@@ -426,7 +447,8 @@ class Session:
         s = self.ws.settings
         t = s.trajectory
         snd = self.sound_settings()
-        payload = {"gun": run.gun, "muzzle_velocity": run.main["muzzle_velocity"], "zero_range": t.get("zero", 100.0), "max_range": t.get("range", 1000.0),
+        zero, far = TRAJECTORY_DEFAULTS[s.system]
+        payload = {"gun": run.gun, "muzzle_velocity": run.main["muzzle_velocity"], "zero_range": t.get("zero", zero), "max_range": t.get("range", far),
                    "sight_height": t.get("sight", 0.04), "crosswind": t.get("wind", 0.0),
                    "atmosphere": {"temperature": snd["temperature"], "pressure": snd["pressure"], "humidity": snd["humidity"]}}
 

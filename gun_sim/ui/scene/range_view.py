@@ -388,6 +388,7 @@ class FiringRange:
         self.meshes = Obj()
         self.rifle = None
         self.gun = None
+        self.custom = None          # the gun's own 3D model (custom_model.py), drawn in place of the meshes
         self.view = Obj(DEFAULT_VIEW)
         self.cameraMode = "auto"
         self.cutaway = False
@@ -464,9 +465,20 @@ class FiringRange:
         self.meshes = rifle.meshes
         self.rifle = rifle
         self.gun = gun
+        if self.custom is not None:
+            self.custom.place(rifle.layout)
         self._reset_state()
         _emit(self.onChange)
         return rifle
+
+    pin_fall = PIN_FALL
+
+    def set_custom(self, model):
+        """Draw this CustomModel instead of the gun's own shapes; None goes back to them."""
+        if model is not None and self.rifle is not None:
+            model.place(self.layout)
+        self.custom = model
+        self.cam = None
 
     @property
     def busy(self):
@@ -2127,6 +2139,8 @@ class FiringRange:
         L = self.layout
         rear = min(L.boltRear, L.buttX) - 10
         front = L.muzzleX
+        if self.custom is not None:
+            rear, front = self.custom.rear - 10, self.custom.front
         goals = Obj(
             # The butt is nearest the default camera, so the frame leans towards it.
             rifle=Obj(x=(rear + front) / 2 - 0.06 * (front - rear), y=-L.recR * 1.5, width=(front - rear) * 1.3),
@@ -2250,51 +2264,58 @@ class FiringRange:
         def optional(mesh, model, material, clip=False):
             return [item(mesh, model, material, clip)] if mesh is not None else []
 
+        # The magazine drops out while it is changed, along the grip's rake in a handgun.
+        drop = self._mag_drop()
+        rake = nz(L.feed.rake, 0)
+        mag_at = chain(gun_at, translation(-drop * math.sin(rake), -drop * math.cos(rake), 0))
         lv, ck = L.lever, L.crank
-        items = rotary_parts(self, gun_at, mount_at, MATERIALS) if L.rotary else [
-            item(m.steel, gun_at, MATERIALS.steel),
-            item(m.furniture, gun_at, MATERIALS.black),
-            *optional(m.wood, gun_at, MATERIALS.wood, True),
-            *optional(m.barrel, barrel_at, MATERIALS.steel, True),
-            *optional(m.paint, gun_at, MATERIALS.paint, True),
-            *optional(m.mount, mount_at, MATERIALS.paint, True),
-            *optional(m.pedestal, still, MATERIALS.black, True),
-            *optional(m.rack, still, MATERIALS.black, True),
-            # A sliding wedge's crank turns as the block drops.
-            *optional(m.crank, (chain(gun_at, translation(ck.px, ck.py, ck.z), rotation_z(-ck.turn * pose.travel / L.stroke))
-                                if ck is not None else None), MATERIALS.bolt),
-            # The bolt stays whole in the cutaway, so it reads clearly inside the cut receiver.
-            item(m.bolt, chain(bolt_at, rotation_x(pose.angle)), MATERIALS.bolt, False),
-            *optional(m.shroud, bolt_at, MATERIALS.steel),
-            # A carrier slides without turning (its bolt head, above, turns in it); a delayed blowback's runs ahead of the head.
-            *optional(m.carrier, chain(gun_at, translation(-pose.carrier, 0, 0)), MATERIALS.steel),
-            # A short-recoil locking block drops out of the bolt as the barrel stops; rollers come in; a lever tips back.
-            *optional(m.lock, chain(barrel_at, translation(0, -pose.lock * nz(L.lockDrop, 0), 0)), MATERIALS.bolt),
-            *optional(m.rollerRight, chain(bolt_at, translation(0, 0, -pose.lock * nz(L.rollerIn, 0))), MATERIALS.bolt),
-            *optional(m.rollerLeft, chain(bolt_at, translation(0, 0, pose.lock * nz(L.rollerIn, 0))), MATERIALS.bolt),
-            *optional(m.lever, (chain(bolt_at, translation(lv.px, lv.py, 0), rotation_z(pose.lever), translation(-lv.px, -lv.py, 0))
-                                if lv is not None else None), MATERIALS.bolt),
-            # The hammer turns on its pin in the receiver.
-            *optional(m.hammer, (chain(gun_at, translation(L.hammer.px, L.hammer.py, 0), rotation_z(self._hammer_angle()))
-                                 if L.hammer is not None else None), MATERIALS.bolt),
-            # A wedge's firing pin is in its block.
-            item(m.striker, bolt_at if wedge else chain(gun_at, translation(-pose.travel + pin_back * L.pinTravel, 0, 0)),
-                 MATERIALS.bolt, False),
-            # A pistol's slide, blued or black; a revolver's stainless frame; the trigger as the shooter pulls it.
-            *optional(m.slide, bolt_at, MATERIALS.steel if H is not None and H.slideMaterial == "steel" else MATERIALS.black),
-            *optional(m.bright, gun_at, MATERIALS.bolt),
-            *optional(m.trigger, (chain(gun_at, translation(H.trigger.x - self._trigger_travel(), H.trigger.y, 0))
-                                  if H is not None else None), MATERIALS.bolt),
-        ]
+        if self.custom is not None:
+            items = self.custom.items(self, pose, gun_at, mag_at)
+        else:
+            items = rotary_parts(self, gun_at, mount_at, MATERIALS) if L.rotary else [
+                item(m.steel, gun_at, MATERIALS.steel),
+                item(m.furniture, gun_at, MATERIALS.black),
+                *optional(m.wood, gun_at, MATERIALS.wood, True),
+                *optional(m.barrel, barrel_at, MATERIALS.steel, True),
+                *optional(m.paint, gun_at, MATERIALS.paint, True),
+                *optional(m.mount, mount_at, MATERIALS.paint, True),
+                *optional(m.pedestal, still, MATERIALS.black, True),
+                *optional(m.rack, still, MATERIALS.black, True),
+                # A sliding wedge's crank turns as the block drops.
+                *optional(m.crank, (chain(gun_at, translation(ck.px, ck.py, ck.z), rotation_z(-ck.turn * pose.travel / L.stroke))
+                                    if ck is not None else None), MATERIALS.bolt),
+                # The bolt stays whole in the cutaway, so it reads clearly inside the cut receiver.
+                item(m.bolt, chain(bolt_at, rotation_x(pose.angle)), MATERIALS.bolt, False),
+                *optional(m.shroud, bolt_at, MATERIALS.steel),
+                # A carrier slides without turning (its bolt head, above, turns in it); a delayed blowback's runs ahead of the head.
+                *optional(m.carrier, chain(gun_at, translation(-pose.carrier, 0, 0)), MATERIALS.steel),
+                # A short-recoil locking block drops out of the bolt as the barrel stops; rollers come in; a lever tips back.
+                *optional(m.lock, chain(barrel_at, translation(0, -pose.lock * nz(L.lockDrop, 0), 0)), MATERIALS.bolt),
+                *optional(m.rollerRight, chain(bolt_at, translation(0, 0, -pose.lock * nz(L.rollerIn, 0))), MATERIALS.bolt),
+                *optional(m.rollerLeft, chain(bolt_at, translation(0, 0, pose.lock * nz(L.rollerIn, 0))), MATERIALS.bolt),
+                *optional(m.lever, (chain(bolt_at, translation(lv.px, lv.py, 0), rotation_z(pose.lever), translation(-lv.px, -lv.py, 0))
+                                    if lv is not None else None), MATERIALS.bolt),
+                # The hammer turns on its pin in the receiver.
+                *optional(m.hammer, (chain(gun_at, translation(L.hammer.px, L.hammer.py, 0), rotation_z(self._hammer_angle()))
+                                     if L.hammer is not None else None), MATERIALS.bolt),
+                # A wedge's firing pin is in its block.
+                item(m.striker, bolt_at if wedge else chain(gun_at, translation(-pose.travel + pin_back * L.pinTravel, 0, 0)),
+                     MATERIALS.bolt, False),
+                # A pistol's slide, blued or black; a revolver's stainless frame; the trigger as the shooter pulls it.
+                *optional(m.slide, bolt_at, MATERIALS.steel if H is not None and H.slideMaterial == "steel" else MATERIALS.black),
+                *optional(m.bright, gun_at, MATERIALS.bolt),
+                *optional(m.trigger, (chain(gun_at, translation(H.trigger.x - self._trigger_travel(), H.trigger.y, 0))
+                                      if H is not None else None), MATERIALS.bolt),
+            ]
         # The recoil spring's coils, bunched between the guide rod's head and the slide's plug.
-        if H is not None and H.spring is not None and m.coil is not None:
+        if H is not None and H.spring is not None and m.coil is not None and self.custom is None:
             S = H.spring
             front = S.x1 - pose.travel
             for k in range(S.n):
                 items.append(item(m.coil, chain(gun_at, translation(S.x0 + ((front - S.x0) * (k + 0.5)) / S.n, S.y, 0)),
                                   MATERIALS.steel))
         # A chain gun's chain round its track (the master link carrying the carrier's T-slot), and its sprockets turning.
-        if L.chain is not None and m.chainLink is not None:
+        if L.chain is not None and m.chainLink is not None and self.custom is None:
             C = L.chain
             tr = C.track
             q = self._chain_q()
@@ -2398,22 +2419,21 @@ class FiringRange:
                 dx = nz(moved.dx if moved is not None else None, 0) - cp.star
                 dr = nz(moved.dr if moved is not None else None, 0)
                 add_round("live" if incoming else kind, self._chamber_matrix(cyl, k, dx, dr))
-        # The magazine (dropped out while it is changed, along the grip's rake in a handgun), its follower and
+        # The magazine, its follower and
         # the rounds left in it; a loader's ready rack, which stays put; or the belt.
         F = L.feed
         feed_state = self._feed_state()
-        drop = self._mag_drop()
-        rake = nz(F.rake, 0)
-        mag_at = chain(gun_at, translation(-drop * math.sin(rake), -drop * math.cos(rake), 0))
-        if m.magazine is not None:
+        if m.magazine is not None and self.custom is None:
             items.append(item(m.magazine, mag_at, MATERIALS.black))
-        if m.magFollower is not None:
+        if m.magFollower is not None and self.custom is None:
             items.append(item(m.magFollower, chain(mag_at, F.follower(self.mag, feed_state.lift)), MATERIALS.black))
         if F.rackStatic:
             for e in F.rounds(self.mag):
                 add_round("live", e.m)
         elif not F.belt:
-            for e in F.rounds(self.mag, feed_state.lift):
+            held = F.rounds(self.mag, feed_state.lift)
+            # A model's magazine isn't quite the shape of the simulated one: only the rounds at its lips are sure to be inside it.
+            for e in held[:2] if self.custom is not None else held:
                 add_round("live", chain(mag_at, e.m))
         else:
             # The cover (swung up for a new belt) carries the feed lever and slide; the belt lies on the ground beside the gun.

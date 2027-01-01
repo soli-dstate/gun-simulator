@@ -17,6 +17,10 @@ from ..widgets import text_dim, tooltip
 LEVELS = [("recorded", "Recorded", "Driven into a saturating recorder, the way recordings and films of shots sound: the peak flattens, the body and echoes come up."),
           ("normalized", "Normalised", "The loudest moment at full scale, without saturation. The crack and echoes are as quiet as they really are next to the blast."),
           ("calibrated", "Calibrated", "Full scale stands for a fixed sound level, so guns and distances compare with each other.")]
+# What the simulator takes: a drag stops there.
+LIMITS = {"distance": (0.0, 2000.0), "listener_height": (0.0, 100.0), "muzzle_height": (0.0, 100.0), "temperature": (-60.0, 60.0),
+          "humidity": (0.0, 100.0), "pressure": (30e3, 120e3), "sample_rate": (8000, 192000), "blast_cells": (100, 5000),
+          "blast_radius": (0.3, 20.0), "blast_time": (0.002, 0.2), "convection_mach": (0.0, 0.89)}
 PAD_REACH = 200.0     # m at the edge of the listener pad
 
 
@@ -101,6 +105,11 @@ class SoundPanel:
         return s[key]
 
     def _set(self, key: str, value) -> None:
+        if key in LIMITS:
+            lo, hi = LIMITS[key]
+            value = min(max(value, lo), hi)
+        if key == "distance" and value < 0.05:
+            value = 0.0         # at the gun itself: the shooter's ear
         self.app.ws.settings.sound[key] = value
         self.app.session.sound_changed()
 
@@ -239,7 +248,9 @@ class SoundPanel:
         s.level_mode = widgets.segmented("levelmode", LEVELS, s.level_mode)
         if s.level_mode == "recorded":
             imgui.set_next_item_width(-1)
-            _, s.drive_db = imgui.slider_float("##drive", s.drive_db, 0.0, 60.0, "Drive %.0f dB")
+            changed, s.drive_db = imgui.slider_float("##drive", s.drive_db, 0.0, 60.0, "Drive %.0f dB")
+            if changed:
+                player.mixer.set_drive(round(s.drive_db))
             tooltip("How hard the shot overloads the recorder. Higher brings up the body and the echoes.")
         elif s.level_mode == "calibrated":
             imgui.set_next_item_width(-1)

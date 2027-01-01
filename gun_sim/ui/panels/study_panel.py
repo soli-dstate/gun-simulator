@@ -328,6 +328,9 @@ class StudyPanel:
                 self.picked = None
                 xs = study.linspace(*self.x_range, self.x_steps, self.x_field.log)
                 ys = study.linspace(*self.y_range, self.y_steps, self.y_field.log) if self.two and self.y_field else None
+                # A whole number is tried once, however finely its range was cut.
+                xs = sorted({float(round(v)) for v in xs}) if self.x_field.integer else xs
+                ys = sorted({float(round(v)) for v in ys}) if ys and self.y_field.integer else ys
                 session.start_sweep(self.x_field.path, xs, self.y_field.path if self.two and self.y_field else None, ys, self.full)
             imgui.end_disabled()
         imgui.end_child()
